@@ -1145,12 +1145,41 @@ function buildAnthropicContent(textPrompt: string, fileParts?: AttachedPdf[]): s
   ];
 }
 
+/** エラー文から秘密の値（設定済みのAPIキー・プロキシ認証情報、キーらしき文字列）を伏せる */
+function redactSecrets(text: string, settings: YTSummarizerSettings): string {
+  let out = text;
+  const secrets = [
+    settings.claudeApiKey,
+    settings.geminiApiKey,
+    settings.openaiApiKey,
+    settings.proxyConfig?.password,
+    settings.proxyConfig?.username,
+  ].filter((v): v is string => typeof v === "string" && v.trim().length >= 4);
+  for (const secret of secrets) {
+    out = out.split(secret.trim()).join("***");
+  }
+  return out
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-***")
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, "AIza***")
+    .replace(/([?&](?:key|api_key|apikey|access_token)=)[^&\s"']+/gi, "$1***")
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+\/=-]+/gi, "$1***")
+    .replace(/((?:x-api-key|x-goog-api-key|authorization)["']?\s*[:=]\s*["']?)[^"',\s}]+/gi, "$1***");
+}
+
+/** 画面ログ向けにエラー文を伏せ字・短縮する */
+function summarizeErrorForLog(err: unknown, settings: YTSummarizerSettings): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const oneLine = redactSecrets(raw, settings).replace(/\s+/g, " ").trim();
+  return oneLine.length > 200 ? `${oneLine.slice(0, 200)}…` : oneLine;
+}
+
 async function callModelWithFallback(
   settings: YTSummarizerSettings,
   textPrompt: string,
   fileParts: AttachedPdf[] | undefined,
   maxTokens: number,
   controller?: RunController,
+  logCallback?: (msg: string) => void,
 ): Promise<FallbackCallResult> {
   const candidates = settings.fallbackMode === "manual" ? [settings.modelPriority[0]] : settings.modelPriority;
 
@@ -1161,13 +1190,19 @@ async function callModelWithFallback(
   };
 
   let lastError: unknown = null;
+  let failedLabel = "";
   for (const modelId of candidates) {
     controller?.throwIfAborted();
     const info = getModelInfo(modelId);
     const apiKey = apiKeyForProvider[info.provider];
     if (!apiKey) {
       lastError = new Error(`${info.label} の APIキーが未設定のためスキップしました`);
+      logCallback?.(`⚠️ ${info.label}（${modelId}）: APIキーが未設定のためスキップ`);
+      failedLabel = info.label;
       continue;
+    }
+    if (failedLabel) {
+      logCallback?.(`🔁 ${failedLabel} が使えなかったため ${info.label}（${modelId}）に切り替えます`);
     }
     try {
       let result: LlmCallResult;
@@ -1184,9 +1219,16 @@ async function callModelWithFallback(
       if (isAbortedError(err)) throw err;
       lastError = err;
       console.error(`[YTSummarizer] ${modelId} 呼び出し失敗`, err);
+      logCallback?.(`⚠️ ${info.label}（${modelId}）の呼び出しに失敗: ${summarizeErrorForLog(err, settings)}`);
+      failedLabel = info.label;
     }
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  if (lastError instanceof Error) {
+    // 呼び出し元の画面ログやNoticeにもエラー文がそのまま出るため、秘密の値を伏せたものに差し替える
+    lastError.message = redactSecrets(lastError.message, settings);
+    throw lastError;
+  }
+  throw new Error(redactSecrets(String(lastError), settings));
 }
 
 interface TranscriptResult {
@@ -1239,6 +1281,7 @@ interface CategoryClassificationInput {
   sections: SummarySections;
   description?: string;
   controller?: RunController;
+  logCallback?: (msg: string) => void;
 }
 
 interface ReceptionEntryInput {
@@ -1444,12 +1487,12 @@ export default class YTSummarizerPlugin extends Plugin {
     }
 
     if (!trimmedUrl && pdfs.length > 0) {
-      await this.summarizePdf({ pdfs, category, folderName, titleInput, controller: run });
+      await this.summarizePdf({ pdfs, category, folderName, titleInput, controller: run, logCallback });
       return;
     }
 
     if (!trimmedUrl && trimmedText) {
-      await this.summarizeText({ text: trimmedText, category, folderName, titleInput, controller: run });
+      await this.summarizeText({ text: trimmedText, category, folderName, titleInput, controller: run, logCallback });
       return;
     }
 
@@ -1537,6 +1580,7 @@ export default class YTSummarizerPlugin extends Plugin {
         sections: summary.sections,
         description,
         controller: run,
+        logCallback: log,
       });
       jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
       progress.hide();
@@ -1832,7 +1876,7 @@ export default class YTSummarizerPlugin extends Plugin {
 
     const prompt = buildCategoryClassificationPrompt({ ...args, categories });
     try {
-      const result = await callModelWithFallback(this.settings, prompt, undefined, 200, args.controller);
+      const result = await callModelWithFallback(this.settings, prompt, undefined, 200, args.controller, args.logCallback);
       const category = parseCategoryChoice(result.text, categories);
       if (!category) {
         console.warn("[YTSummarizer] AIカテゴリ分類が既存カテゴリに一致しませんでした", result.text);
@@ -1969,6 +2013,7 @@ export default class YTSummarizerPlugin extends Plugin {
         fallbackCategory: category,
         sections: summary.sections,
         controller,
+        logCallback: log,
       });
       jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
       progress.hide();
@@ -2175,7 +2220,7 @@ export default class YTSummarizerPlugin extends Plugin {
       controller?.throwIfAborted();
       if (chunks.length > 1) logCallback?.(`🤖 清書中 ${i + 1}/${chunks.length}...`);
       const prompt = buildArticlePrompt({ title, url, category, text: chunks[i], part: i + 1, totalParts: chunks.length });
-      const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller);
+      const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller, logCallback);
       // 成功した呼び出しは、この後のパースや後半チャンクで失敗しても料金を数えられるよう先に記録する
       usageTracker?.add(result.modelUsed, result.inputTokens, result.outputTokens);
       const parsed = parseSections(result.text, false, result.modelUsed);
@@ -2245,14 +2290,14 @@ export default class YTSummarizerPlugin extends Plugin {
     return filePath;
   }
 
-  async summarizeText(args: { text: string; category: string; folderName: string; titleInput: string; controller: RunController }) {
-    const { text, category, folderName, titleInput, controller } = args;
+  async summarizeText(args: { text: string; category: string; folderName: string; titleInput: string; controller: RunController; logCallback?: (msg: string) => void }) {
+    const { text, category, folderName, titleInput, controller, logCallback } = args;
     // 成功したAPI呼び出しの使用量（途中で失敗・停止しても、成功分は累計に足す）
     const jobUsage = new UsageTracker();
     const progress = new ProgressNotice();
     progress.show("🤖 優先モデルで清書中...");
     try {
-      const summary = await this.summarizeTextWithModel({ text, category, controller, usageTracker: jobUsage });
+      const summary = await this.summarizeTextWithModel({ text, category, controller, logCallback, usageTracker: jobUsage });
       progress.hide();
 
       progress.show("🏷️ 優先モデルでカテゴリ分類中...");
@@ -2263,6 +2308,7 @@ export default class YTSummarizerPlugin extends Plugin {
         fallbackCategory: category,
         sections: summary.sections,
         controller,
+        logCallback,
       });
       jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
       progress.hide();
@@ -2312,9 +2358,10 @@ export default class YTSummarizerPlugin extends Plugin {
     text: string;
     category: string;
     controller?: RunController;
+    logCallback?: (msg: string) => void;
     usageTracker?: UsageTracker;
   }): Promise<{ sections: SummarySections; usage: { input: number; output: number }; modelUsed: string }> {
-    const { text, category, controller, usageTracker } = args;
+    const { text, category, controller, logCallback, usageTracker } = args;
     const chunks = chunkLongText(text, CLEANUP_CHUNK_CHARS);
     if (chunks.length === 0) throw new Error("入力テキストが空のため清書できません");
 
@@ -2326,7 +2373,7 @@ export default class YTSummarizerPlugin extends Plugin {
     for (let i = 0; i < chunks.length; i++) {
       controller?.throwIfAborted();
       const prompt = buildTextPrompt({ text: chunks[i], category, part: i + 1, totalParts: chunks.length });
-      const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller);
+      const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller, logCallback);
       // 成功した呼び出しは、この後のパースや後半チャンクで失敗しても料金を数えられるよう先に記録する
       usageTracker?.add(result.modelUsed, result.inputTokens, result.outputTokens);
       const parsed = parseSections(result.text, false, result.modelUsed);
@@ -2394,14 +2441,14 @@ export default class YTSummarizerPlugin extends Plugin {
     await this.app.workspace.getLeaf("tab").openFile(file);
   }
 
-  async summarizePdf(args: { pdfs: AttachedPdf[]; category: string; folderName: string; titleInput: string; controller: RunController }) {
-    const { pdfs, category, folderName, titleInput, controller } = args;
+  async summarizePdf(args: { pdfs: AttachedPdf[]; category: string; folderName: string; titleInput: string; controller: RunController; logCallback?: (msg: string) => void }) {
+    const { pdfs, category, folderName, titleInput, controller, logCallback } = args;
     // 成功したAPI呼び出しの使用量（途中で失敗・停止しても、成功分は累計に足す）
     const jobUsage = new UsageTracker();
     const progress = new ProgressNotice();
     progress.show(`🤖 優先モデルで添付ファイルを清書中（ファイル${pdfs.length}件）...`);
     try {
-      const summary = await this.summarizePdfWithModel({ pdfs, category, controller, usageTracker: jobUsage });
+      const summary = await this.summarizePdfWithModel({ pdfs, category, controller, logCallback, usageTracker: jobUsage });
       progress.hide();
 
       const today = localDateString();
@@ -2418,6 +2465,7 @@ export default class YTSummarizerPlugin extends Plugin {
         fallbackCategory: category,
         sections: summary.sections,
         controller,
+        logCallback,
       });
       jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
       progress.hide();
@@ -2466,11 +2514,12 @@ export default class YTSummarizerPlugin extends Plugin {
     pdfs: AttachedPdf[];
     category: string;
     controller?: RunController;
+    logCallback?: (msg: string) => void;
     usageTracker?: UsageTracker;
   }): Promise<{ sections: SummarySections; extractedTitle?: string; usage: { input: number; output: number }; modelUsed: string }> {
-    const { pdfs, controller, usageTracker } = args;
+    const { pdfs, controller, logCallback, usageTracker } = args;
     const prompt = buildPdfPrompt();
-    const result = await callModelWithFallback(this.settings, prompt, pdfs, CLEANUP_MAX_TOKENS, controller);
+    const result = await callModelWithFallback(this.settings, prompt, pdfs, CLEANUP_MAX_TOKENS, controller, logCallback);
     usageTracker?.add(result.modelUsed, result.inputTokens, result.outputTokens);
     const parsed = parseSections(result.text, true, result.modelUsed);
     if (result.truncated) notifyCleanupTruncated();
@@ -2581,7 +2630,7 @@ export default class YTSummarizerPlugin extends Plugin {
             log(`🔄 ${i + 1}/${chunks.length} リトライ（${attempt + 1}回目）...`);
           }
           try {
-            const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller);
+            const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller, log);
             if (result.truncated) log(`⚠️ ${i + 1}/${chunks.length} は出力上限で途中まで（末尾を確認してください）`);
             inputTokens += result.inputTokens;
             outputTokens += result.outputTokens;
@@ -2724,7 +2773,7 @@ export default class YTSummarizerPlugin extends Plugin {
         part: i + 1,
         totalParts: chunks.length,
       });
-      const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller);
+      const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller, logCallback);
       // 成功した呼び出しは、この後のパースや後半チャンクで失敗しても料金を数えられるよう先に記録する
       usageTracker?.add(result.modelUsed, result.inputTokens, result.outputTokens);
       const parsed = parseSections(result.text, false, result.modelUsed);
@@ -3280,6 +3329,7 @@ export default class YTSummarizerPlugin extends Plugin {
       sections: summary.sections,
       description: data.description,
       controller,
+      logCallback,
     });
     jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
 

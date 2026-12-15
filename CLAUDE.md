@@ -62,7 +62,7 @@ Select-String -Path ".\main.js" -Pattern "openaiApiKey" | Select-Object -First 3
 
 - `claudeApiKey`・`geminiApiKey`・`openaiApiKey` がそれぞれ3件以上 → 正常
 - 見覚えのない別プラグイン由来の文字列が出る → 別プラグイン混入。即再ビルド
-- main.js サイズ: 205KB前後が正常（清書プロンプト強化前は195KB前後、Gemini/OpenAI対応前は80KB前後だった）
+- main.js サイズ: 255〜265KB前後が正常（2026-12時点。それ以前は205KB前後、清書プロンプト強化前は195KB前後、Gemini/OpenAI対応前は80KB前後だった）
 
 ---
 
@@ -140,7 +140,7 @@ Select-String -Path ".\main.js" -Pattern "openaiApiKey" | Select-Object -First 3
   geminiApiKey: "",
   openaiApiKey: "",
   outputFolder: "Obsidian/Youtube要約",
-  modelPriority: ["gemini-2.5-flash", "claude-haiku-4-5-20251001", "claude-sonnet-4-6"],
+  modelPriority: ["gemini-3.5-flash-lite", "claude-haiku-4-5-20251001", "claude-sonnet-4-6"],
   fallbackMode: "auto",  // "auto" | "manual"
   playlistConcurrency: 2,  // 再生リストの同時処理数（1〜4。loadSettingsでclampPlaylistConcurrency()により範囲外は丸められる）
   categories: ["投資・経済", "心理学", "語学", "ノート術", "学習法"],
@@ -170,7 +170,7 @@ Select-String -Path ".\main.js" -Pattern "openaiApiKey" | Select-Object -First 3
 `MODEL_REGISTRY`（`src/main.ts`）で全モデルを一元管理。設定画面の優先順位1〜3ドロップダウンはここから選択肢を生成する。
 
 ```typescript
-"gemini-2.5-flash":           provider: gemini,     input $0.30/1M, output $2.50/1M
+"gemini-3.5-flash-lite":      provider: gemini,     input $0.30/1M, output $2.50/1M
 "gemini-2.5-pro":             provider: gemini,     input $1.25/1M, output $10.0/1M（200K超で$2.50/$15.0だが簡略化して基本料金のみ計算）
 "claude-sonnet-4-6":          provider: anthropic,  input $3/1M,    output $15/1M
 "claude-haiku-4-5-20251001":  provider: anthropic,  input $1.0/1M,  output $5.0/1M
@@ -180,6 +180,8 @@ Select-String -Path ".\main.js" -Pattern "openaiApiKey" | Select-Object -First 3
 "gpt-5.6-luna":               provider: openai,     input $0.2/1M,  output $1.2/1M
 USD_TO_JPY = 150
 ```
+
+- `MODEL_PRICING` には旧 `gemini-2.5-flash`（$0.30/$2.50）も残している。`MODEL_REGISTRY` からは外れているが、過去に保存された `modelPriority` や累計の計算で参照されうるため削除しないこと
 
 新モデル追加時は `MODEL_REGISTRY`（id/provider/label）と `MODEL_PRICING`（料金）の両方に追記すること。
 
@@ -192,6 +194,8 @@ USD_TO_JPY = 150
   - `"auto"`: 優先順位1のモデルでエラー（レート制限・通信エラー・APIエラー等）が出ると、自動的に優先順位2→3の順で再試行する
   - `"manual"`: 自動フォールバックせず、常に優先順位1のモデルのみを使用する（優先順位2・3は未使用の控え）
 - 実装は `callModelWithFallback()`（`src/main.ts`）。対応するプロバイダのAPIキーが未設定の候補は自動的にスキップする
+- 失敗・スキップ・切り替えは開発者コンソールに加えて画面のログ欄にも出す（`callModelWithFallback()` の6番目の引数 `logCallback`）。出す内容は「失敗したモデル名（ID）＋エラー文の要点（1行・200字まで）」と「次のモデルに切り替えます」。エラー文は `redactSecrets()` で設定済みのAPIキー・プロキシ認証情報、`sk-…`/`AIza…`/`key=`/`Bearer` などを `***` に伏せてから出す。最後に投げ直すエラーの message も伏せ字にしてあるため、呼び出し元のNotice・ログにも秘密の値は出ない
+- 新しく `callModelWithFallback()` を呼ぶ箇所を足すときは、そのモードの `logCallback` を必ず渡すこと（渡さないと失敗理由が画面に出ない）
 - コスト計算は実際に応答した `modelUsed` を使う（`calcCostUsd(summary.modelUsed, ...)`）。優先順位1のモデル名では計算しないこと（フォールバックが発生した場合に料金を誤計算するため）
 
 ---
@@ -499,7 +503,7 @@ stdout: {"title": "...", "siteName": "...", "text": ""}
 - `geminiApiKey`が設定されている場合のみ発動。未設定なら従来通り「❌ この動画には字幕がありません」のNoticeで終了
 - 動作: 文字起こしを使わず、YouTube動画のURLをそのままGemini APIに`fileData.fileUri`として渡し、Geminiに動画（音声・映像）を直接視聴させて清書を生成する（`buildVideoUrlPrompt()` → `callGemini(..., videoUrl)` → `parseSections()`）
 - 実装: `YTSummarizerPlugin.summarizeVideoByUrlWithGemini()`。単一URL処理は`runSummarize()`の`NO_TRANSCRIPT`/`TRANSCRIPTS_DISABLED`ケース内、プレイリスト処理は`summarizeSingleVideoForPlaylist()`の`fetchYouTubeData()`失敗時キャッチ内から呼ばれる
-- 使用モデル: `getFallbackGeminiModelId()`が`modelPriority`内の最初のGeminiモデルを選ぶ（`modelPriority`にGeminiが無ければ`gemini-2.5-flash`にフォールバック）。Claude/OpenAIへのフォールバックは行わない（この機能はGemini API固有のため）
+- 使用モデル: `getFallbackGeminiModelId()`が`modelPriority`内の最初のGeminiモデルを選ぶ（`modelPriority`にGeminiが無ければ`gemini-3.5-flash-lite`にフォールバック）。Claude/OpenAIへのフォールバックは行わない（この機能はGemini API固有のため）
 - タイトル・概要欄・公開日は`fetchVideoMeta()`（`get_transcript.py --meta-only`）から取得。`--meta-only`モードは従来`publish_date`を常に空文字で返していたが、この対応で実際の値を返すよう修正済み
 - 保存フォーマット・清書セクション構成・プロンプトの基本ルールは通常のYouTube処理フローと同一。「文字起こし」を「添付された動画」に置き換えた専用プロンプト（`buildVideoUrlPrompt()`）を使う点のみ異なる
 
@@ -507,6 +511,7 @@ stdout: {"title": "...", "siteName": "...", "text": ""}
 
 ## 変更履歴
 
+- 2026-12-15: モデル呼び出しの失敗理由（モデル名・エラー要点、秘密の値は伏せ字）と次モデルへの切り替えを清書中の画面ログにも出すようにした（`callModelWithFallback()` に `logCallback` 引数、`redactSecrets()`/`summarizeErrorForLog()` を追加。テキスト・ファイル添付モードとカテゴリ分類にも `logCallback` を通した）。CLAUDE.md の旧 `gemini-2.5-flash` 表記を `gemini-3.5-flash-lite` に更新
 - 2026-10-18: 再生リスト動画の保存先を他のYouTube動画と同じチャンネル名フォルダーに統一。カテゴリ分類にも実際の保存先名を渡し、再生リスト取得後は誤解を招く手動保存先の行を隠してチャンネル別保存を表示。標準ビルドでNode組み込みの`https`を外部扱いにし、`main.js`を更新できるようにした。
 - 2026-09-20: **`MODEL_PRICING` の Claude Haiku 4.5 の単価を実際の料金に修正した。** `claude-haiku-4-5-20251001` を input $0.8/1M・output $4/1M としていたが、現行の公式料金は input $1.0/1M・output $5.0/1M（旧Haiku 3.5の$0.8/$4を引きずっていた）。Haiku で清書した分のコストが約25%過小計上されていた（`calcCostUsd()` が今回分・累計の両方に使うため、`data.json` の `totalCostUsd` に記録済みの過去分はそのまま。必要なら設定画面の累計リセットで作り直す）。料金定数以外は不変。
 - 2026-09-20: **再生リスト結果モーダルの失敗一覧を「URL一括コピー＋理由のみ」に変更した。** 従来は失敗した動画ごとにカード（動画タイトル＋URL入力欄＋コピーボタン＋理由）を並べていたため、失敗が多いと1本ずつコピーする必要があり、タイトルの情報量も再試行の役に立っていなかった。失敗URLを改行区切りでまとめた読み取り専用テキストエリア（`.yt-summarizer-result-url-area`、最大10行・縦リサイズ可）と`URLをまとめてコピー（N件）`ボタン（`.yt-summarizer-result-copy-all-btn`）に置き換え、動画タイトルの表示は廃止して理由だけを出すようにした。理由は同一文言でまとめて `理由: 〜 ×N件` と表示する（`.yt-summarizer-result-reason-list`）。あわせて失敗理由が空文字のときに `（3回リトライ済み）` だけになっていたのを直し、`不明なエラーが発生しました（3回リトライ済み）` と出るようにした（`runPlaylistSummarize()` の `results.push`）。クリップボードAPIが失敗したときはテキストエリアを選択状態にして手動コピーへ逃がす。旧CSS（`.yt-summarizer-result-failed-title` / `-url-row` / `-url-input`）は未使用になったため削除。再生リストの処理フロー・リトライ回数・プロンプト・パース・保存フォーマットは不変。
