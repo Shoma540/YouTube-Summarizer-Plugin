@@ -22,7 +22,9 @@ availability が None（=バッジ無しの通常動画）のものは必ず残�
 import os
 import sys
 import json
+import shutil
 import subprocess
+import tempfile
 
 sys.stdout.reconfigure(encoding='utf-8')
 sys.stderr.reconfigure(encoding='utf-8')
@@ -55,10 +57,28 @@ def get_playlist_info(url):
         "ignoreerrors": True,
     }
 
+    # yt-dlp は終了時に cookiefile へ Cookie を書き戻すため、元の cookies.txt を渡すと
+    # ログアウト状態の Cookie で上書きされ、2回目以降の取得が失敗していた（2026-12）。
+    # 一時フォルダにコピーしたものを渡し、元のファイルは書き換えさせない。コピーは成功・失敗にかかわらず消す。
     cookies_path = os.path.join(os.path.dirname(__file__), "cookies.txt")
+    temp_cookies_path = None
     if os.path.exists(cookies_path):
-        ydl_opts["cookiefile"] = cookies_path
+        fd, temp_cookies_path = tempfile.mkstemp(prefix="ytsum_cookies_", suffix=".txt")
+        os.close(fd)
+        shutil.copyfile(cookies_path, temp_cookies_path)
+        ydl_opts["cookiefile"] = temp_cookies_path
 
+    try:
+        return _extract_playlist_info(yt_dlp, ydl_opts, url)
+    finally:
+        if temp_cookies_path:
+            try:
+                os.remove(temp_cookies_path)
+            except OSError:
+                pass
+
+
+def _extract_playlist_info(yt_dlp, ydl_opts, url):
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
         if info is None:

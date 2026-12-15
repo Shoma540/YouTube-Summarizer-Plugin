@@ -366,9 +366,12 @@
 }
 
 .yt-summarizer-stop-btn {
-  background: var(--background-modifier-error, #a03030);
+  background: var(--background-modifier-error-hover, #c03a3a);
   color: var(--text-on-accent, #fff);
   font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .yt-summarizer-stop-btn:hover:not(:disabled) {

@@ -1,7 +1,25 @@
-import { App, Editor, FileSystemAdapter, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, TFolder, normalizePath } from "obsidian";
-import { execFile } from "child_process";
+import { App, Editor, FileSystemAdapter, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, TFolder, normalizePath, requestUrl } from "obsidian";
 import type { ChildProcess } from "child_process";
-import * as https from "https";
+
+/**
+ * スマホ版ObsidianにはNodeのモジュールが無いので、child_process / https は
+ * トップレベルでimportせず、デスクトップで使う瞬間にだけ require する。
+ */
+const IS_DESKTOP = Platform.isDesktopApp;
+
+function nodeRequire<T>(name: string): T {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  return require(name) as T;
+}
+
+/** スマホ（Pythonが使えない環境）で呼ばれたら明示的に断る。 */
+function desktopVaultBasePath(app: App): string {
+  const adapter = app.vault.adapter;
+  if (!IS_DESKTOP || typeof FileSystemAdapter !== "function" || !(adapter instanceof FileSystemAdapter)) {
+    throw new Error("この機能はPC版Obsidianでのみ動作します");
+  }
+  return adapter.getBasePath();
+}
 
 /** 停止ボタンで打ち切ったときに投げる。通常のエラーとNoticeを出し分けるために区別する。 */
 class AbortedError extends Error {
@@ -100,6 +118,20 @@ function cancellableRequest(
   controller?: RunController,
 ): Promise<CancellableResponse> {
   controller?.throwIfAborted();
+  if (!IS_DESKTOP) {
+    // スマホ: Nodeのhttpsが無いのでrequestUrlを使う（送信中の1リクエストは中断できない）
+    return requestUrl({ url, method, headers, body, throw: false }).then((res) => {
+      if (controller?.isAborted) throw new AbortedError();
+      let json: any;
+      try {
+        json = res.json;
+      } catch {
+        throw new Error(`APIの応答を解析できませんでした (HTTP ${res.status})`);
+      }
+      return { status: res.status, json };
+    });
+  }
+  const https = nodeRequire<typeof import("https")>("https");
   return new Promise((resolve, reject) => {
     let settled = false;
     let unregister = () => undefined;
@@ -174,6 +206,10 @@ function execFileText(
   options: ExecFileTextOptions,
 ): Promise<ExecFileTextResult> {
   controller?.throwIfAborted();
+  if (!IS_DESKTOP) {
+    return Promise.reject(new Error("この機能はPC版Obsidianでのみ動作します"));
+  }
+  const { execFile } = nodeRequire<typeof import("child_process")>("child_process");
   return new Promise<ExecFileTextResult>((resolve, reject) => {
     const child = execFile(file, args, options, (error, stdout, stderr) => {
       controller?.unregisterChild(child);
@@ -202,6 +238,169 @@ class TranscriptError extends Error {
   }
 }
 
+// ─── スマホ用（Pythonを使わない）YouTube・記事の取得 ───────────────────────
+
+interface MobileYouTubeData {
+  title: string;
+  channelName: string;
+  description: string;
+  transcript: string;
+}
+
+/**
+ * YouTubeのプレーヤーAPI（Androidアプリと同じ入口）から動画情報と字幕を取る。
+ * 字幕の優先順は get_transcript.py と同じ（手動 ja/en → 自動 ja/en → 最初の字幕）。
+ * 数字矛盾チェックと低信頼度フラグはスマホ版では行わない。
+ */
+async function fetchYouTubeMobile(videoId: string, withTranscript: boolean): Promise<MobileYouTubeData> {
+  let res;
+  try {
+    res = await requestUrl({
+      url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+      },
+      body: JSON.stringify({
+        context: { client: { clientName: "ANDROID", clientVersion: "20.10.38", androidSdkVersion: 34, hl: "ja", gl: "JP" } },
+        videoId,
+      }),
+      throw: false,
+    });
+  } catch (e) {
+    throw new TranscriptError(`YouTubeへの接続に失敗しました: ${e instanceof Error ? e.message : String(e)}`, "NETWORK_ERROR");
+  }
+  if (res.status >= 400) throw new TranscriptError(`YouTubeの応答エラー (HTTP ${res.status})`, "NETWORK_ERROR");
+  const data = res.json || {};
+  const status = data.playabilityStatus?.status;
+  if (status && status !== "OK") {
+    throw new TranscriptError(data.playabilityStatus?.reason || "動画にアクセスできません", "VIDEO_UNAVAILABLE");
+  }
+  const details = data.videoDetails || {};
+  const result: MobileYouTubeData = {
+    title: details.title || "",
+    channelName: details.author || "",
+    description: details.shortDescription || "",
+    transcript: "",
+  };
+  if (!withTranscript) return result;
+
+  const tracks: Array<{ baseUrl: string; languageCode: string; kind?: string }> =
+    data.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+  if (tracks.length === 0) throw new TranscriptError("この動画には字幕がありません", "NO_TRANSCRIPT");
+  const langs = ["ja", "en"];
+  const pick = (asr: boolean) => {
+    for (const lang of langs) {
+      const t = tracks.find((tr) => (tr.kind === "asr") === asr && tr.languageCode.split("-")[0] === lang);
+      if (t) return t;
+    }
+    return undefined;
+  };
+  const track = pick(false) || pick(true) || tracks[0];
+  const capUrl = `${track.baseUrl.replace(/&fmt=[^&]*/, "")}&fmt=json3`;
+  const cap = await requestUrl({ url: capUrl, throw: false });
+  if (cap.status >= 400) throw new TranscriptError(`字幕の取得に失敗しました (HTTP ${cap.status})`, "NETWORK_ERROR");
+  const events: Array<{ segs?: Array<{ utf8?: string }> }> = cap.json?.events || [];
+  const parts: string[] = [];
+  for (const ev of events) {
+    const text = (ev.segs || []).map((s) => s.utf8 || "").join("").trim();
+    if (text) parts.push(text);
+  }
+  result.transcript = parts.join(" ").replace(/\s+/g, " ").trim();
+  if (!result.transcript) throw new TranscriptError("字幕が空でした", "NO_TRANSCRIPT");
+  return result;
+}
+
+/** article_fetcher.py と同じ順でサイト名を決める。 */
+function extractSiteNameFromDoc(doc: Document): string {
+  const metaContent = (selector: string) => (doc.querySelector(selector)?.getAttribute("content") || "").trim();
+  const og = metaContent('meta[property="og:site_name"]');
+  if (og) return og;
+  const app = metaContent('meta[name="application-name"]');
+  if (app) return app;
+  const title = (doc.title || "").trim();
+  for (const sep of ["｜", "/", "-", "–", "—"]) {
+    if (!title.includes(sep)) continue;
+    const parts = title.split(sep).map((p) => p.trim()).filter((p) => p);
+    if (parts.length === 0) continue;
+    const first = parts[0];
+    const last = parts[parts.length - 1];
+    return first.length <= last.length ? first : last;
+  }
+  return "";
+}
+
+/** BeautifulSoup の get_text("\n", strip=True) 相当。 */
+function nodeTextLines(root: Element): string {
+  const lines: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const t = (node.textContent || "").trim();
+      if (t) lines.push(t);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = (node as Element).tagName.toLowerCase();
+    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return;
+    node.childNodes.forEach(walk);
+  };
+  walk(root);
+  return lines.join("\n");
+}
+
+/** スマホ用の記事取得（article_fetcher.py のTypeScript版）。 */
+async function fetchArticleMobile(url: string, metaOnly: boolean): Promise<{ title: string; siteName: string; text: string }> {
+  let res;
+  try {
+    res = await requestUrl({
+      url,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept-Language": "ja,en;q=0.9",
+      },
+      throw: false,
+    });
+  } catch (e) {
+    throw new Error(`リクエスト失敗: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (res.status >= 400) throw new Error(`HTTPエラー ${res.status}`);
+
+  // 文字コード: ヘッダー → <meta charset> → UTF-8
+  const bytes = res.arrayBuffer;
+  const headerType = Object.entries(res.headers || {}).find(([k]) => k.toLowerCase() === "content-type")?.[1] || "";
+  let charset = (/charset=["']?([\w-]+)/i.exec(headerType) || [])[1] || "";
+  if (!charset) {
+    const head = new TextDecoder("latin1").decode(bytes.slice(0, 4096));
+    charset = (/<meta[^>]+charset=["']?([\w-]+)/i.exec(head) || [])[1] || "utf-8";
+  }
+  let html: string;
+  try {
+    html = new TextDecoder(charset.toLowerCase()).decode(bytes);
+  } catch {
+    html = new TextDecoder("utf-8").decode(bytes);
+  }
+
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const title = (doc.title || "").trim();
+  const siteName = extractSiteNameFromDoc(doc);
+  if (metaOnly) return { title, siteName, text: "" };
+
+  let text = "";
+  const article = doc.querySelector("article");
+  const mainEl = doc.querySelector("main");
+  if (article) {
+    text = nodeTextLines(article);
+  } else if (mainEl) {
+    text = nodeTextLines(mainEl);
+  } else if (doc.body) {
+    doc.body.querySelectorAll("script, style, nav, header, footer").forEach((el) => el.remove());
+    text = nodeTextLines(doc.body);
+  }
+  if (!text || text.length < 500) throw new Error("本文を取得できませんでした（JSレンダリング非対応）");
+  return { title, siteName, text };
+}
+
 interface ProxyConfig {
   username: string;
   password: string;
@@ -216,7 +415,7 @@ interface ModelInfo {
 }
 
 const MODEL_REGISTRY: ModelInfo[] = [
-  { id: "gemini-2.5-flash", provider: "gemini", label: "Gemini 2.5 Flash（高速・低コスト）" },
+  { id: "gemini-3.5-flash-lite", provider: "gemini", label: "Gemini 3.5 Flash-Lite（高速・低コスト）" },
   { id: "gemini-2.5-pro", provider: "gemini", label: "Gemini 2.5 Pro（高品質）" },
   { id: "claude-sonnet-4-6", provider: "anthropic", label: "Claude Sonnet 4.6" },
   { id: "claude-haiku-4-5-20251001", provider: "anthropic", label: "Claude Haiku 4.5" },
@@ -244,6 +443,8 @@ interface YTSummarizerSettings {
   modelPriority: [string, string, string];
   fallbackMode: FallbackMode;
   playlistConcurrency: number;
+  /** 再生リストで1回に処理する本数の上限。0 = 上限なし（未処理を全部処理する、従来の動き） */
+  playlistMaxItems: number;
   categories: string[];
   folderNames: string[];
   totalInputTokens: number;
@@ -330,7 +531,7 @@ function normalizeCategoryList(categories: unknown): string[] {
 }
 
 const DEFAULT_MODEL_PRIORITY: [string, string, string] = [
-  "gemini-2.5-flash",
+  "gemini-3.5-flash-lite",
   "claude-haiku-4-5-20251001",
   "claude-sonnet-4-6",
 ];
@@ -342,6 +543,13 @@ function clampPlaylistConcurrency(value: unknown): number {
   const n = typeof value === "number" ? Math.floor(value) : Number.NaN;
   if (!Number.isFinite(n)) return DEFAULT_PLAYLIST_CONCURRENCY;
   return Math.min(MAX_PLAYLIST_CONCURRENCY, Math.max(1, n));
+}
+
+/** 再生リストの処理本数の上限を正規化する。0以下・不正値は 0（上限なし） */
+function clampPlaylistMaxItems(value: unknown): number {
+  const n = typeof value === "number" ? Math.floor(value) : Number.NaN;
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(n, 100000);
 }
 
 /** 一覧取得の時点で除外した本数を「メンバー限定 2本・視聴不可 1本を除外」の形にする（0本なら空文字） */
@@ -376,6 +584,7 @@ const DEFAULT_SETTINGS: YTSummarizerSettings = {
   modelPriority: [...DEFAULT_MODEL_PRIORITY],
   fallbackMode: "auto",
   playlistConcurrency: DEFAULT_PLAYLIST_CONCURRENCY,
+  playlistMaxItems: 0,
   categories: [...DEFAULT_CATEGORIES],
   folderNames: [],
   totalInputTokens: 0,
@@ -419,6 +628,7 @@ const MODEL_PRICING: Record<string, { input: number; output: number }> = {
   // 200Kトークン超は input:2.50 / output:15.0 に上がるが、清書用途では稀なため基本料金のみで簡略化
   "gemini-2.5-pro": { input: 1.25, output: 10.0 },
   "gemini-2.5-flash": { input: 0.3, output: 2.5 },
+  "gemini-3.5-flash-lite": { input: 0.3, output: 2.5 },
   "gpt-5.6-sol": { input: 5.0, output: 30.0 },
   "gpt-5.6-terra": { input: 2.0, output: 12.0 },
   "gpt-5.6-luna": { input: 0.2, output: 1.2 },
@@ -428,6 +638,42 @@ const USD_TO_JPY = 150;
 function calcCostUsd(model: string, inputTokens: number, outputTokens: number): number {
   const p = MODEL_PRICING[model] || MODEL_PRICING["claude-sonnet-4-6"];
   return (inputTokens / 1_000_000) * p.input + (outputTokens / 1_000_000) * p.output;
+}
+
+/**
+ * 1回の清書処理で「成功した」API呼び出しの使用量を、呼び出しのたびに積み上げる。
+ * 途中（後半のチャンク・パース・分類・保存）で失敗しても、それまでに成功した呼び出しの料金を累計に足すために使う。
+ * 料金は呼び出しごとに実際に使われたモデルの単価で計算する。
+ */
+class UsageTracker {
+  input = 0;
+  output = 0;
+  costUsd = 0;
+
+  add(modelId: string, inputTokens: number, outputTokens: number): void {
+    if (!modelId) return;
+    this.input += inputTokens;
+    this.output += outputTokens;
+    this.costUsd += calcCostUsd(modelId, inputTokens, outputTokens);
+  }
+
+  get isEmpty(): boolean {
+    return this.input === 0 && this.output === 0 && this.costUsd === 0;
+  }
+
+  reset(): void {
+    this.input = 0;
+    this.output = 0;
+    this.costUsd = 0;
+  }
+}
+
+/** ローカル時刻（日本時間）の YYYY-MM-DD。toISOString() はUTCのため、日本時間0〜9時は前日になっていた */
+function localDateString(d: Date = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
 const JA_COLLATOR = new Intl.Collator("ja-JP", { numeric: true, sensitivity: "base" });
@@ -606,7 +852,7 @@ function buildStandardCleanNote(args: {
   const factCheck = args.sourceType === "youtube"
     ? decideFactCheck(category, channel, args.title)
     : "要確認";
-  const themeLink = category && category !== UNCLASSIFIED_CATEGORY ? `[[Theme/${category}|${category}]]` : "";
+  const themeLink = category && category !== UNCLASSIFIED_CATEGORY ? `[[03 Theme/${category}|${category}]]` : "";
   const keyPoints = deriveKeyPoints(args.cleanup);
   const relatedLinks = [
     "[[MOC-Youtube清書]]",
@@ -953,6 +1199,26 @@ interface TranscriptResult {
   channelName: string;
 }
 
+interface YouTubeVideoData {
+  title: string;
+  transcript: string;
+  description: string;
+  conflictNote: string;
+  channelName: string;
+  publishDate: string;
+}
+
+/** 字幕が存在しない・無効化されている動画のエラーか（Gemini動画直接清書の発動条件） */
+function isNoCaptionError(err: unknown): boolean {
+  return err instanceof TranscriptError && (err.code === "NO_TRANSCRIPT" || err.code === "TRANSCRIPTS_DISABLED");
+}
+
+/** 字幕なし動画の清書に使うGeminiモデル: modelPriority内の最初のGeminiモデル、無ければ gemini-3.5-flash-lite */
+function getFallbackGeminiModelId(settings: YTSummarizerSettings): string {
+  const found = settings.modelPriority.find((id) => getModelInfo(id).provider === "gemini" && MODEL_REGISTRY.some((m) => m.id === id));
+  return found || "gemini-3.5-flash-lite";
+}
+
 interface SummarySections {
   cleanup: string;
 }
@@ -1202,32 +1468,62 @@ export default class YTSummarizerPlugin extends Plugin {
     let publishDate = "動画公開日不明";
     log(`[1/1] 処理開始：${titleInput || trimmedUrl}`);
     log("📺 YouTube情報を取得中...");
+    // 成功したAPI呼び出しの使用量（途中で失敗・停止しても、成功分は累計に足す）
+    const jobUsage = new UsageTracker();
     const progress = new ProgressNotice();
     progress.show("📺 YouTube情報を取得中...");
     try {
-      const data = await this.fetchYouTubeData(videoId, run);
+      // 字幕なし動画は Gemini APIキーがあれば動画URLを Gemini に直接渡して清書する（キーが無ければ従来通りスキップ）
+      let data: YouTubeVideoData;
+      let noCaption = false;
+      try {
+        data = await this.fetchYouTubeData(videoId, run);
+      } catch (fetchErr) {
+        if (!isNoCaptionError(fetchErr) || !this.settings.geminiApiKey) throw fetchErr;
+        noCaption = true;
+        log("📺 字幕がないため、動画情報だけ取得します...");
+        data = await this.fetchNoCaptionVideoData(videoId, run);
+      }
       title = data.title;
       transcript = data.transcript;
       description = data.description;
       conflictNote = data.conflictNote;
       publishDate = data.publishDate;
       progress.hide();
-      if (!transcript || transcript.trim().length < 50) {
-        throw new Error("文字起こしを取得できませんでした。字幕がない動画は清書できません。");
+      if (!noCaption && (!transcript || transcript.trim().length < 50)) {
+        if (!this.settings.geminiApiKey) {
+          throw new Error("文字起こしを取得できませんでした。字幕がない動画は清書できません。");
+        }
+        noCaption = true;
       }
       log(`📺 取得完了：${title}`);
-      log("🤖 優先モデルで清書中...");
-      progress.show("🤖 優先モデルで清書中...");
-      const summary = await this.summarizeVideoWithModel({
-        title,
-        url: trimmedUrl,
-        category,
-        transcript,
-        description,
-        conflictNote,
-        controller: run,
-        logCallback: log,
-      });
+      let summary: { sections: SummarySections; usage: { input: number; output: number }; modelUsed: string };
+      if (noCaption) {
+        progress.show("🎬 字幕なしのため Gemini で動画から清書中...");
+        summary = await this.summarizeVideoByUrlWithGemini({
+          usageTracker: jobUsage,
+          title,
+          videoId,
+          url: trimmedUrl,
+          description,
+          controller: run,
+          logCallback: log,
+        });
+      } else {
+        log("🤖 優先モデルで清書中...");
+        progress.show("🤖 優先モデルで清書中...");
+        summary = await this.summarizeVideoWithModel({
+          usageTracker: jobUsage,
+          title,
+          url: trimmedUrl,
+          category,
+          transcript,
+          description,
+          conflictNote,
+          controller: run,
+          logCallback: log,
+        });
+      }
       progress.hide();
       log(`🤖 清書完了（${getModelLabel(summary.modelUsed)}）`);
       log("🏷️ 優先モデルでカテゴリ分類中...");
@@ -1242,6 +1538,7 @@ export default class YTSummarizerPlugin extends Plugin {
         description,
         controller: run,
       });
+      jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
       progress.hide();
       log("💾 保存中...");
       const savedPath = await this.saveNote({
@@ -1256,14 +1553,11 @@ export default class YTSummarizerPlugin extends Plugin {
         model: summary.modelUsed,
       });
 
-      const inputTokens = summary.usage.input + classification.usage.input;
-      const outputTokens = summary.usage.output + classification.usage.output;
-      const cost = calcCostUsd(summary.modelUsed, summary.usage.input, summary.usage.output)
-        + (classification.modelUsed ? calcCostUsd(classification.modelUsed, classification.usage.input, classification.usage.output) : 0);
-      this.settings.totalInputTokens += inputTokens;
-      this.settings.totalOutputTokens += outputTokens;
-      this.settings.totalCostUsd += cost;
-      await this.saveSettings();
+      // 料金は呼び出しごとに実際のモデルの単価で積み上げた値を使う（分割清書の途中でモデルが変わっても正しく数える）
+      const committed = await this.commitUsage(jobUsage);
+      const inputTokens = committed.input;
+      const outputTokens = committed.output;
+      const cost = committed.costUsd;
 
       const cumulativeUsd = this.settings.totalCostUsd;
       const noticeText =
@@ -1280,6 +1574,7 @@ export default class YTSummarizerPlugin extends Plugin {
       doneCallback?.(savedPath);
     } catch (err: unknown) {
       progress.hide();
+      await this.commitPartialUsage(jobUsage, log);
       if (isAbortedError(err)) {
         new Notice("⏹️ 清書を停止しました", 5000);
         log("[1/1] ⏹️ 停止しました");
@@ -1294,7 +1589,8 @@ export default class YTSummarizerPlugin extends Plugin {
             break;
           case "NO_TRANSCRIPT":
           case "TRANSCRIPTS_DISABLED": {
-            new Notice("⏭️ この動画には字幕がないためスキップしました。ノートは作成していません。", 8000);
+            // ここに来るのは Gemini APIキー未設定のとき（設定済みなら動画を Gemini に直接渡して清書している）
+            new Notice("⏭️ この動画には字幕がないためスキップしました。ノートは作成していません。\n（Gemini APIキーを設定すると、字幕なし動画も動画から直接清書できます）", 8000);
             break;
           }
           case "VIDEO_UNAVAILABLE":
@@ -1322,7 +1618,7 @@ export default class YTSummarizerPlugin extends Plugin {
     }
   }
 
-  async fetchYouTubeData(videoId: string, controller?: RunController): Promise<{ title: string; transcript: string; description: string; conflictNote: string; channelName: string; publishDate: string }> {
+  async fetchYouTubeData(videoId: string, controller?: RunController): Promise<YouTubeVideoData> {
     const t = await this.fetchTranscript(videoId, controller);
     return {
       title: t.title || `YouTube_${videoId}`,
@@ -1335,6 +1631,10 @@ export default class YTSummarizerPlugin extends Plugin {
   }
 
   async fetchVideoMeta(videoId: string): Promise<{ title: string; channelName: string; description: string; publishDate: string }> {
+    if (!IS_DESKTOP) {
+      const m = await fetchYouTubeMobile(videoId, false);
+      return { title: m.title, channelName: m.channelName, description: m.description, publishDate: "動画公開日不明" };
+    }
     const stdout = await this.callPythonScript(["--meta-only", videoId]);
     const data = JSON.parse(stdout);
     return {
@@ -1346,11 +1646,7 @@ export default class YTSummarizerPlugin extends Plugin {
   }
 
   private async callPythonScript(args: string[], controller?: RunController): Promise<string> {
-    const adapter = this.app.vault.adapter;
-    if (!(adapter instanceof FileSystemAdapter)) {
-      throw new Error("デスクトップ版Obsidianでのみ動作します");
-    }
-    const basePath = adapter.getBasePath();
+    const basePath = desktopVaultBasePath(this.app);
     const pluginDir = this.manifest.dir
       ? `${basePath}/${this.manifest.dir}`
       : `${basePath}/.obsidian/plugins/${this.manifest.id}`;
@@ -1406,7 +1702,7 @@ export default class YTSummarizerPlugin extends Plugin {
   }
 
   async appendReceptionEntry(args: ReceptionEntryInput): Promise<void> {
-    const receptionPath = normalizePath("Index/受付.md");
+    const receptionPath = normalizePath("01 Index/受付.md");
     const fileLinkPath = normalizePath(args.filePath).replace(/\.md$/i, "");
     const entry = [
       `- [[${fileLinkPath}]]`,
@@ -1423,8 +1719,8 @@ export default class YTSummarizerPlugin extends Plugin {
       "- [更新記録](<更新記録.md>)",
       "",
       "## AI向けの見方",
-      "- [Source](<../Source/>): MyObsidian全体の元資料。",
-      "- [Theme](<../Theme/>): MyObsidian全体を横断して、同じテーマの情報を集約する。",
+      "- [Source](<../02 Source/>): MyObsidian全体の元資料。",
+      "- [Theme](<../03 Theme/>): MyObsidian全体を横断して、同じテーマの情報を集約する。",
       "- [Index](<./>): MyObsidian全体の入口、一覧、更新ルールを置く。",
       "",
       "## 未整理",
@@ -1435,7 +1731,7 @@ export default class YTSummarizerPlugin extends Plugin {
 
     let file = this.app.vault.getAbstractFileByPath(receptionPath);
     if (!file) {
-      await this.ensureFolder("Index");
+      await this.ensureFolder("01 Index");
       file = await this.app.vault.create(receptionPath, defaultContent);
     }
     if (!(file instanceof TFile)) {
@@ -1499,6 +1795,33 @@ export default class YTSummarizerPlugin extends Plugin {
       : this.settings.categories[0] || UNCLASSIFIED_CATEGORY;
   }
 
+  /**
+   * UsageTracker に積んだ使用量を累計（data.json）に足して保存する。足した後は tracker を空にするため、
+   * 成功時と失敗時の両方から呼んでも二重計上にならない。足した分を返す。
+   */
+  async commitUsage(tracker: UsageTracker): Promise<{ input: number; output: number; costUsd: number }> {
+    const committed = { input: tracker.input, output: tracker.output, costUsd: tracker.costUsd };
+    if (tracker.isEmpty) return committed;
+    this.settings.totalInputTokens += committed.input;
+    this.settings.totalOutputTokens += committed.output;
+    this.settings.totalCostUsd += committed.costUsd;
+    tracker.reset();
+    await this.saveSettings();
+    return committed;
+  }
+
+  /** 失敗・停止時用: それまでに成功した呼び出しの料金を累計に足し、足した場合はログに残す（ここでの失敗は元のエラー表示を邪魔しない） */
+  async commitPartialUsage(tracker: UsageTracker, log?: (msg: string) => void): Promise<void> {
+    try {
+      const c = await this.commitUsage(tracker);
+      if (c.costUsd > 0 || c.input > 0 || c.output > 0) {
+        log?.(`💰 失敗・停止までに成功した呼び出し分を累計に加算: ${c.input}in + ${c.output}out tokens / $${c.costUsd.toFixed(4)}（約${(c.costUsd * USD_TO_JPY).toFixed(1)}円）`);
+      }
+    } catch (e) {
+      console.error("[YTSummarizer] 使用量の累計保存に失敗", e);
+    }
+  }
+
   async classifyCategory(args: CategoryClassificationInput): Promise<CategoryClassificationResult> {
     this.settings.categories = normalizeCategoryList(this.settings.categories);
     const categories = this.settings.categories;
@@ -1535,6 +1858,20 @@ export default class YTSummarizerPlugin extends Plugin {
   }
 
   async fetchTranscript(videoId: string, controller?: RunController): Promise<TranscriptResult> {
+    if (!IS_DESKTOP) {
+      controller?.throwIfAborted();
+      const m = await fetchYouTubeMobile(videoId, true);
+      controller?.throwIfAborted();
+      return {
+        transcript: m.transcript,
+        conflictNote: "",
+        hasManual: false,
+        publishDate: "動画公開日不明",
+        title: m.title,
+        description: m.description,
+        channelName: m.channelName,
+      };
+    }
     let stdout: string;
     try {
       stdout = await this.callPythonScript([videoId], controller);
@@ -1594,6 +1931,8 @@ export default class YTSummarizerPlugin extends Plugin {
     const log = (msg: string) => logCallback?.(msg);
     log(`[1/1] 処理開始：${titleInput || url}`);
     log("📄 記事を取得中...");
+    // 成功したAPI呼び出しの使用量（途中で失敗・停止しても、成功分は累計に足す）
+    const jobUsage = new UsageTracker();
     const progress = new ProgressNotice();
     progress.show("📄 記事を取得中...");
     try {
@@ -1609,6 +1948,7 @@ export default class YTSummarizerPlugin extends Plugin {
       log("🤖 優先モデルで清書中...");
       progress.show("🤖 優先モデルで清書中...");
       const summary = await this.summarizeArticleWithModel({
+        usageTracker: jobUsage,
         title,
         url,
         category,
@@ -1630,6 +1970,7 @@ export default class YTSummarizerPlugin extends Plugin {
         sections: summary.sections,
         controller,
       });
+      jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
       progress.hide();
 
       log("💾 保存中...");
@@ -1643,14 +1984,11 @@ export default class YTSummarizerPlugin extends Plugin {
         model: summary.modelUsed,
       });
 
-      const inputTokens = summary.usage.input + classification.usage.input;
-      const outputTokens = summary.usage.output + classification.usage.output;
-      const cost = calcCostUsd(summary.modelUsed, summary.usage.input, summary.usage.output)
-        + (classification.modelUsed ? calcCostUsd(classification.modelUsed, classification.usage.input, classification.usage.output) : 0);
-      this.settings.totalInputTokens += inputTokens;
-      this.settings.totalOutputTokens += outputTokens;
-      this.settings.totalCostUsd += cost;
-      await this.saveSettings();
+      // 料金は呼び出しごとに実際のモデルの単価で積み上げた値を使う（分割清書の途中でモデルが変わっても正しく数える）
+      const committed = await this.commitUsage(jobUsage);
+      const inputTokens = committed.input;
+      const outputTokens = committed.output;
+      const cost = committed.costUsd;
 
       const cumulativeUsd = this.settings.totalCostUsd;
       const noticeText =
@@ -1667,6 +2005,7 @@ export default class YTSummarizerPlugin extends Plugin {
       doneCallback?.(savedPath);
     } catch (err: unknown) {
       progress.hide();
+      await this.commitPartialUsage(jobUsage, log);
       if (isAbortedError(err)) {
         new Notice("⏹️ 清書を停止しました", 5000);
         log("[1/1] ⏹️ 停止しました");
@@ -1686,11 +2025,13 @@ export default class YTSummarizerPlugin extends Plugin {
   }
 
   async fetchArticle(url: string, controller?: RunController): Promise<{ title: string; text: string }> {
-    const adapter = this.app.vault.adapter;
-    if (!(adapter instanceof FileSystemAdapter)) {
-      throw new Error("デスクトップ版Obsidianでのみ動作します(ファイルシステムアクセスが必要)");
+    if (!IS_DESKTOP) {
+      controller?.throwIfAborted();
+      const a = await fetchArticleMobile(url, false);
+      controller?.throwIfAborted();
+      return { title: a.title, text: a.text };
     }
-    const basePath = adapter.getBasePath();
+    const basePath = desktopVaultBasePath(this.app);
     const pluginDir = this.manifest.dir
       ? `${basePath}/${this.manifest.dir}`
       : `${basePath}/.obsidian/plugins/${this.manifest.id}`;
@@ -1750,11 +2091,11 @@ export default class YTSummarizerPlugin extends Plugin {
   }
 
   async fetchArticleMeta(url: string): Promise<{ title: string; siteName: string }> {
-    const adapter = this.app.vault.adapter;
-    if (!(adapter instanceof FileSystemAdapter)) {
-      throw new Error("デスクトップ版Obsidianでのみ動作します(ファイルシステムアクセスが必要)");
+    if (!IS_DESKTOP) {
+      const a = await fetchArticleMobile(url, true);
+      return { title: a.title, siteName: a.siteName };
     }
-    const basePath = adapter.getBasePath();
+    const basePath = desktopVaultBasePath(this.app);
     const pluginDir = this.manifest.dir
       ? `${basePath}/${this.manifest.dir}`
       : `${basePath}/.obsidian/plugins/${this.manifest.id}`;
@@ -1816,8 +2157,9 @@ export default class YTSummarizerPlugin extends Plugin {
     text: string;
     controller?: RunController;
     logCallback?: (msg: string) => void;
+    usageTracker?: UsageTracker;
   }): Promise<{ sections: SummarySections; usage: { input: number; output: number }; modelUsed: string }> {
-    const { title, url, category, text, controller, logCallback } = args;
+    const { title, url, category, text, controller, logCallback, usageTracker } = args;
     const chunks = chunkLongText(text, CLEANUP_CHUNK_CHARS);
     if (chunks.length === 0) throw new Error("記事本文が空のため清書できません");
     if (chunks.length > 1) {
@@ -1834,6 +2176,8 @@ export default class YTSummarizerPlugin extends Plugin {
       if (chunks.length > 1) logCallback?.(`🤖 清書中 ${i + 1}/${chunks.length}...`);
       const prompt = buildArticlePrompt({ title, url, category, text: chunks[i], part: i + 1, totalParts: chunks.length });
       const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller);
+      // 成功した呼び出しは、この後のパースや後半チャンクで失敗しても料金を数えられるよう先に記録する
+      usageTracker?.add(result.modelUsed, result.inputTokens, result.outputTokens);
       const parsed = parseSections(result.text, false, result.modelUsed);
       parts.push(parsed.sections.cleanup);
       inputTokens += result.inputTokens;
@@ -1855,7 +2199,7 @@ export default class YTSummarizerPlugin extends Plugin {
 
   async saveArticleNote(args: { title: string; url: string; category: string; folderName: string; sections: SummarySections; titleInput: string; model: string }): Promise<string> {
     const { title, url, category, folderName, sections, titleInput, model } = args;
-    const today = new Date().toISOString().split("T")[0];
+    const today = localDateString();
     const baseFolder = normalizePath(this.settings.outputFolder.replace(/^\/+|\/+$/g, ""));
 
     const sanitize = (s: string) => s
@@ -1903,10 +2247,12 @@ export default class YTSummarizerPlugin extends Plugin {
 
   async summarizeText(args: { text: string; category: string; folderName: string; titleInput: string; controller: RunController }) {
     const { text, category, folderName, titleInput, controller } = args;
+    // 成功したAPI呼び出しの使用量（途中で失敗・停止しても、成功分は累計に足す）
+    const jobUsage = new UsageTracker();
     const progress = new ProgressNotice();
     progress.show("🤖 優先モデルで清書中...");
     try {
-      const summary = await this.summarizeTextWithModel({ text, category, controller });
+      const summary = await this.summarizeTextWithModel({ text, category, controller, usageTracker: jobUsage });
       progress.hide();
 
       progress.show("🏷️ 優先モデルでカテゴリ分類中...");
@@ -1918,6 +2264,7 @@ export default class YTSummarizerPlugin extends Plugin {
         sections: summary.sections,
         controller,
       });
+      jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
       progress.hide();
 
       await this.saveTextNote({
@@ -1929,14 +2276,11 @@ export default class YTSummarizerPlugin extends Plugin {
         model: summary.modelUsed,
       });
 
-      const inputTokens = summary.usage.input + classification.usage.input;
-      const outputTokens = summary.usage.output + classification.usage.output;
-      const cost = calcCostUsd(summary.modelUsed, summary.usage.input, summary.usage.output)
-        + (classification.modelUsed ? calcCostUsd(classification.modelUsed, classification.usage.input, classification.usage.output) : 0);
-      this.settings.totalInputTokens += inputTokens;
-      this.settings.totalOutputTokens += outputTokens;
-      this.settings.totalCostUsd += cost;
-      await this.saveSettings();
+      // 料金は呼び出しごとに実際のモデルの単価で積み上げた値を使う（分割清書の途中でモデルが変わっても正しく数える）
+      const committed = await this.commitUsage(jobUsage);
+      const inputTokens = committed.input;
+      const outputTokens = committed.output;
+      const cost = committed.costUsd;
 
       const cumulativeUsd = this.settings.totalCostUsd;
       const noticeText =
@@ -1949,6 +2293,7 @@ export default class YTSummarizerPlugin extends Plugin {
       new Notice(noticeText, 10000);
     } catch (err: unknown) {
       progress.hide();
+      await this.commitPartialUsage(jobUsage);
       if (isAbortedError(err)) {
         new Notice("⏹️ 清書を停止しました", 5000);
         return;
@@ -1967,8 +2312,9 @@ export default class YTSummarizerPlugin extends Plugin {
     text: string;
     category: string;
     controller?: RunController;
+    usageTracker?: UsageTracker;
   }): Promise<{ sections: SummarySections; usage: { input: number; output: number }; modelUsed: string }> {
-    const { text, category, controller } = args;
+    const { text, category, controller, usageTracker } = args;
     const chunks = chunkLongText(text, CLEANUP_CHUNK_CHARS);
     if (chunks.length === 0) throw new Error("入力テキストが空のため清書できません");
 
@@ -1981,6 +2327,8 @@ export default class YTSummarizerPlugin extends Plugin {
       controller?.throwIfAborted();
       const prompt = buildTextPrompt({ text: chunks[i], category, part: i + 1, totalParts: chunks.length });
       const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller);
+      // 成功した呼び出しは、この後のパースや後半チャンクで失敗しても料金を数えられるよう先に記録する
+      usageTracker?.add(result.modelUsed, result.inputTokens, result.outputTokens);
       const parsed = parseSections(result.text, false, result.modelUsed);
       parts.push(parsed.sections.cleanup);
       inputTokens += result.inputTokens;
@@ -2002,7 +2350,7 @@ export default class YTSummarizerPlugin extends Plugin {
 
   async saveTextNote(args: { text: string; category: string; folderName: string; sections: SummarySections; titleInput: string; model: string }) {
     const { text, category, folderName, sections, titleInput, model } = args;
-    const today = new Date().toISOString().split("T")[0];
+    const today = localDateString();
     const baseFolder = normalizePath(this.settings.outputFolder.replace(/^\/+|\/+$/g, ""));
 
     const sanitize = (s: string, max: number) => s
@@ -2048,13 +2396,15 @@ export default class YTSummarizerPlugin extends Plugin {
 
   async summarizePdf(args: { pdfs: AttachedPdf[]; category: string; folderName: string; titleInput: string; controller: RunController }) {
     const { pdfs, category, folderName, titleInput, controller } = args;
+    // 成功したAPI呼び出しの使用量（途中で失敗・停止しても、成功分は累計に足す）
+    const jobUsage = new UsageTracker();
     const progress = new ProgressNotice();
     progress.show(`🤖 優先モデルで添付ファイルを清書中（ファイル${pdfs.length}件）...`);
     try {
-      const summary = await this.summarizePdfWithModel({ pdfs, category, controller });
+      const summary = await this.summarizePdfWithModel({ pdfs, category, controller, usageTracker: jobUsage });
       progress.hide();
 
-      const today = new Date().toISOString().split("T")[0];
+      const today = localDateString();
       const finalTitle = titleInput.trim()
         || summary.extractedTitle
         || stripSupportedFileExtension(pdfs[0].name)
@@ -2069,6 +2419,7 @@ export default class YTSummarizerPlugin extends Plugin {
         sections: summary.sections,
         controller,
       });
+      jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
       progress.hide();
 
       await this.savePdfNote({
@@ -2079,14 +2430,11 @@ export default class YTSummarizerPlugin extends Plugin {
         model: summary.modelUsed,
       });
 
-      const inputTokens = summary.usage.input + classification.usage.input;
-      const outputTokens = summary.usage.output + classification.usage.output;
-      const cost = calcCostUsd(summary.modelUsed, summary.usage.input, summary.usage.output)
-        + (classification.modelUsed ? calcCostUsd(classification.modelUsed, classification.usage.input, classification.usage.output) : 0);
-      this.settings.totalInputTokens += inputTokens;
-      this.settings.totalOutputTokens += outputTokens;
-      this.settings.totalCostUsd += cost;
-      await this.saveSettings();
+      // 料金は呼び出しごとに実際のモデルの単価で積み上げた値を使う（分割清書の途中でモデルが変わっても正しく数える）
+      const committed = await this.commitUsage(jobUsage);
+      const inputTokens = committed.input;
+      const outputTokens = committed.output;
+      const cost = committed.costUsd;
 
       const cumulativeUsd = this.settings.totalCostUsd;
       const noticeText =
@@ -2099,6 +2447,7 @@ export default class YTSummarizerPlugin extends Plugin {
       new Notice(noticeText, 10000);
     } catch (err: unknown) {
       progress.hide();
+      await this.commitPartialUsage(jobUsage);
       if (isAbortedError(err)) {
         new Notice("⏹️ 清書を停止しました", 5000);
         return;
@@ -2117,10 +2466,12 @@ export default class YTSummarizerPlugin extends Plugin {
     pdfs: AttachedPdf[];
     category: string;
     controller?: RunController;
+    usageTracker?: UsageTracker;
   }): Promise<{ sections: SummarySections; extractedTitle?: string; usage: { input: number; output: number }; modelUsed: string }> {
-    const { pdfs, controller } = args;
+    const { pdfs, controller, usageTracker } = args;
     const prompt = buildPdfPrompt();
     const result = await callModelWithFallback(this.settings, prompt, pdfs, CLEANUP_MAX_TOKENS, controller);
+    usageTracker?.add(result.modelUsed, result.inputTokens, result.outputTokens);
     const parsed = parseSections(result.text, true, result.modelUsed);
     if (result.truncated) notifyCleanupTruncated();
     return {
@@ -2136,7 +2487,7 @@ export default class YTSummarizerPlugin extends Plugin {
 
   async savePdfNote(args: { title: string; category: string; folderName: string; sections: SummarySections; model: string }) {
     const { title, category, folderName, sections, model } = args;
-    const today = new Date().toISOString().split("T")[0];
+    const today = localDateString();
     const baseFolder = normalizePath(this.settings.outputFolder.replace(/^\/+|\/+$/g, ""));
 
     const sanitize = (s: string) => s
@@ -2346,8 +2697,9 @@ export default class YTSummarizerPlugin extends Plugin {
     conflictNote: string;
     controller?: RunController;
     logCallback?: (msg: string) => void;
+    usageTracker?: UsageTracker;
   }): Promise<{ sections: SummarySections; extractedTitle?: string; usage: { input: number; output: number }; modelUsed: string }> {
-    const { title, url, category, transcript, description, conflictNote, controller, logCallback } = args;
+    const { title, url, category, transcript, description, conflictNote, controller, logCallback, usageTracker } = args;
     const chunks = chunkLongText(transcript, CLEANUP_CHUNK_CHARS);
     if (chunks.length === 0) throw new Error("文字起こしが空のため清書できません");
     if (chunks.length > 1) {
@@ -2373,6 +2725,8 @@ export default class YTSummarizerPlugin extends Plugin {
         totalParts: chunks.length,
       });
       const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller);
+      // 成功した呼び出しは、この後のパースや後半チャンクで失敗しても料金を数えられるよう先に記録する
+      usageTracker?.add(result.modelUsed, result.inputTokens, result.outputTokens);
       const parsed = parseSections(result.text, false, result.modelUsed);
       parts.push(parsed.sections.cleanup);
       inputTokens += result.inputTokens;
@@ -2389,6 +2743,59 @@ export default class YTSummarizerPlugin extends Plugin {
         output: outputTokens,
       },
       modelUsed,
+    };
+  }
+
+  /** 字幕なし動画用: 字幕取得に失敗したので --meta-only でタイトル・概要欄・チャンネル名・公開日だけ取り直す */
+  async fetchNoCaptionVideoData(videoId: string, controller?: RunController): Promise<YouTubeVideoData> {
+    controller?.throwIfAborted();
+    let meta = { title: "", channelName: "", description: "", publishDate: "動画公開日不明" };
+    try {
+      meta = await this.fetchVideoMeta(videoId);
+    } catch (err) {
+      console.warn("[YTSummarizer] 字幕なし動画のメタ情報取得に失敗", err);
+    }
+    controller?.throwIfAborted();
+    return {
+      title: meta.title || `YouTube_${videoId}`,
+      transcript: "",
+      description: meta.description,
+      conflictNote: "",
+      channelName: meta.channelName,
+      publishDate: meta.publishDate || "動画公開日不明",
+    };
+  }
+
+  /**
+   * 字幕なし動画の清書: 動画URLを Gemini に fileData として渡し、動画そのものを素材に清書する。
+   * Gemini API 固有の機能のため、Claude/OpenAI へのフォールバックは行わない。戻り値は summarizeVideoWithModel() と同じ形。
+   */
+  async summarizeVideoByUrlWithGemini(args: {
+    title: string;
+    videoId: string;
+    url: string;
+    description: string;
+    controller?: RunController;
+    logCallback?: (msg: string) => void;
+    usageTracker?: UsageTracker;
+  }): Promise<{ sections: SummarySections; extractedTitle?: string; usage: { input: number; output: number }; modelUsed: string }> {
+    const { title, videoId, url, description, controller, logCallback, usageTracker } = args;
+    const apiKey = this.settings.geminiApiKey;
+    if (!apiKey) throw new Error("Gemini APIキーが設定されていません");
+    const modelId = getFallbackGeminiModelId(this.settings);
+    logCallback?.(`🎬 字幕なしのため、動画を ${getModelLabel(modelId)} に直接渡して清書します`);
+    controller?.throwIfAborted();
+    const prompt = buildVideoUrlPrompt({ title, url, description });
+    // Gemini が受け付けるのは通常の視聴URL形式のため、youtu.be / shorts などは watch?v= に揃えて渡す
+    const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const result = await callGemini(apiKey, modelId, prompt, undefined, CLEANUP_MAX_TOKENS, videoUrl, controller);
+    usageTracker?.add(modelId, result.inputTokens, result.outputTokens);
+    const parsed = parseSections(result.text, false, modelId);
+    if (result.truncated) notifyCleanupTruncated(logCallback);
+    return {
+      sections: { cleanup: parsed.sections.cleanup },
+      usage: { input: result.inputTokens, output: result.outputTokens },
+      modelUsed: modelId,
     };
   }
 
@@ -2464,7 +2871,7 @@ export default class YTSummarizerPlugin extends Plugin {
 
   async saveNote(args: { title: string; url: string; category: string; folderName: string; channelName: string; publishDate: string; sections: SummarySections; titleInput: string; model: string }): Promise<string> {
     const { title, url, category, folderName, channelName, publishDate, sections, titleInput, model } = args;
-    const today = new Date().toISOString().split("T")[0];
+    const today = localDateString();
     const date = publishDate || "動画公開日不明";
     const baseFolder = normalizePath(this.settings.outputFolder.replace(/^\/+|\/+$/g, ""));
 
@@ -2526,6 +2933,7 @@ export default class YTSummarizerPlugin extends Plugin {
       merged.fallbackMode = "auto";
     }
     merged.playlistConcurrency = clampPlaylistConcurrency(merged.playlistConcurrency);
+    merged.playlistMaxItems = clampPlaylistMaxItems(merged.playlistMaxItems);
     if (typeof merged.geminiApiKey !== "string") {
       merged.geminiApiKey = "";
     }
@@ -2567,11 +2975,8 @@ export default class YTSummarizerPlugin extends Plugin {
   }
 
   async callPlaylistScript(url: string): Promise<{ items: Array<{ url: string; title: string }>; playlistTitle: string; playlistCount: number | null; membersOnlyCount: number; unavailableCount: number }> {
-    const adapter = this.app.vault.adapter;
-    if (!(adapter instanceof FileSystemAdapter)) {
-      throw new Error("デスクトップ版Obsidianでのみ動作します");
-    }
-    const basePath = adapter.getBasePath();
+    if (!IS_DESKTOP) throw new Error("再生リストはPC版Obsidianでのみ対応しています（スマホでは1本ずつURLを入れてください）");
+    const basePath = desktopVaultBasePath(this.app);
     const pluginDir = this.manifest.dir
       ? `${basePath}/${this.manifest.dir}`
       : `${basePath}/.obsidian/plugins/${this.manifest.id}`;
@@ -2680,6 +3085,12 @@ export default class YTSummarizerPlugin extends Plugin {
       }
       targetItems = items.filter((item) => dupMap.get(item.url) === null);
     }
+    // 処理本数の上限（設定画面）。処理済みを除いた未処理の先頭から上限本数だけ処理する。0 = 上限なし
+    const maxItems = clampPlaylistMaxItems(this.settings.playlistMaxItems);
+    if (maxItems > 0 && targetItems.length > maxItems) {
+      log(`🔢 処理本数の上限 ${maxItems}本：未処理 ${targetItems.length}本のうち先頭 ${maxItems}本だけ処理します`);
+      targetItems = targetItems.slice(0, maxItems);
+    }
     const n = targetItems.length;
     const concurrency = Math.min(clampPlaylistConcurrency(this.settings.playlistConcurrency), n);
     let nextIndex = 0;
@@ -2705,18 +3116,18 @@ export default class YTSummarizerPlugin extends Plugin {
           }
           log(`${prefix} 🔄 リトライ（${attempt + 1}回目）...`);
         }
+        // この1回分の試行で成功したAPI呼び出しの使用量。成功・失敗・停止のどれで終わっても finally で数える
+        const attemptUsage = new UsageTracker();
         try {
-          const { inputTokens, outputTokens, cost, filePath, modelUsed, classificationModelLabel } = await this.summarizeSingleVideoForPlaylist({
+          const { filePath, modelUsed, classificationModelLabel } = await this.summarizeSingleVideoForPlaylist({
             url: item.url,
             titleOverride: item.title,
             category,
             folderName,
             controller,
             logCallback: (msg: string) => log(`${prefix} ${msg}`),
+            usageTracker: attemptUsage,
           });
-          sessionInputTokens += inputTokens;
-          sessionOutputTokens += outputTokens;
-          sessionCostUsd += cost;
           lastSuccessFilePath = filePath;
           countModel(cleanupModelCounts, getModelLabel(modelUsed));
           countModel(classificationModelCounts, classificationModelLabel);
@@ -2734,6 +3145,13 @@ export default class YTSummarizerPlugin extends Plugin {
           }
           error = e instanceof Error ? e.message : String(e);
           log(`${prefix} ❌ 失敗（${attempt + 1}回目）：${error}`);
+          if (!attemptUsage.isEmpty) {
+            log(`${prefix} 💰 失敗した回までに成功した呼び出し分も集計します: $${attemptUsage.costUsd.toFixed(4)}`);
+          }
+        } finally {
+          sessionInputTokens += attemptUsage.input;
+          sessionOutputTokens += attemptUsage.output;
+          sessionCostUsd += attemptUsage.costUsd;
         }
       }
 
@@ -2799,41 +3217,59 @@ export default class YTSummarizerPlugin extends Plugin {
     new ResultModal(this.app, results, sessionCostUsd, sessionInputTokens, sessionOutputTokens, this.settings.totalCostUsd, cleanupModelCounts, classificationModelCounts).open();
   }
 
-  async summarizeSingleVideoForPlaylist(args: { url: string; titleOverride: string; category: string; folderName: string; controller?: RunController; logCallback?: (msg: string) => void }): Promise<{ inputTokens: number; outputTokens: number; cost: number; filePath: string; modelUsed: string; classificationModelLabel: string }> {
+  async summarizeSingleVideoForPlaylist(args: { url: string; titleOverride: string; category: string; folderName: string; controller?: RunController; logCallback?: (msg: string) => void; usageTracker?: UsageTracker }): Promise<{ inputTokens: number; outputTokens: number; cost: number; filePath: string; modelUsed: string; classificationModelLabel: string }> {
     const { url, titleOverride, category, folderName, controller, logCallback } = args;
+    // 呼び出し元（再生リストのリトライ）が渡した tracker に成功分を積む。この関数が失敗しても、呼び出し元が成功分を数えられる
+    const jobUsage = args.usageTracker ?? new UsageTracker();
 
     const videoId = extractVideoId(url);
     if (!videoId) throw new Error("有効なYouTube URLではありません");
 
-    let data: { title: string; transcript: string; description: string; conflictNote: string; channelName: string; publishDate: string };
+    // 字幕なし動画は Gemini APIキーがあれば動画URLを Gemini に直接渡して清書する（キーが無ければ従来通りスキップ）
+    let data: YouTubeVideoData;
+    let noCaption = false;
     try {
       data = await this.fetchYouTubeData(videoId, controller);
     } catch (err) {
       if (isAbortedError(err)) throw err;
-      const isNoCaption = err instanceof TranscriptError && (err.code === "NO_TRANSCRIPT" || err.code === "TRANSCRIPTS_DISABLED");
-      if (isNoCaption) {
-        throw new Error("字幕なしのためスキップしました");
+      if (isNoCaptionError(err)) {
+        if (!this.settings.geminiApiKey) throw new Error("字幕なしのためスキップしました");
+        noCaption = true;
+        data = await this.fetchNoCaptionVideoData(videoId, controller);
+      } else {
+        throw err;
       }
-      throw err;
     }
 
-    if (!data.transcript || data.transcript.trim().length < 50) {
-      throw new Error("字幕が取得できませんでした（字幕がない動画は清書できません）");
+    if (!noCaption && (!data.transcript || data.transcript.trim().length < 50)) {
+      if (!this.settings.geminiApiKey) throw new Error("字幕が取得できませんでした（字幕がない動画は清書できません）");
+      noCaption = true;
     }
 
     const finalTitle = titleOverride || data.title;
     const itemFolderName = normalizeFolderNameCandidate(data.channelName) || folderName;
 
-    const summary = await this.summarizeVideoWithModel({
-      title: finalTitle,
-      url,
-      category,
-      transcript: data.transcript,
-      description: data.description,
-      conflictNote: data.conflictNote,
-      controller,
-      logCallback,
-    });
+    const summary = noCaption
+      ? await this.summarizeVideoByUrlWithGemini({
+        usageTracker: jobUsage,
+        title: finalTitle,
+        videoId,
+        url,
+        description: data.description,
+        controller,
+        logCallback,
+      })
+      : await this.summarizeVideoWithModel({
+        usageTracker: jobUsage,
+        title: finalTitle,
+        url,
+        category,
+        transcript: data.transcript,
+        description: data.description,
+        conflictNote: data.conflictNote,
+        controller,
+        logCallback,
+      });
 
     const classification = await this.classifyCategory({
       sourceType: "YouTube動画",
@@ -2845,6 +3281,7 @@ export default class YTSummarizerPlugin extends Plugin {
       description: data.description,
       controller,
     });
+    jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
 
     const filePath = await this.saveNoteForPlaylist({
       title: finalTitle,
@@ -2857,10 +3294,9 @@ export default class YTSummarizerPlugin extends Plugin {
       model: summary.modelUsed,
     });
 
-    const inputTokens = summary.usage.input + classification.usage.input;
-    const outputTokens = summary.usage.output + classification.usage.output;
-    const cost = calcCostUsd(summary.modelUsed, summary.usage.input, summary.usage.output)
-      + (classification.modelUsed ? calcCostUsd(classification.modelUsed, classification.usage.input, classification.usage.output) : 0);
+    const inputTokens = jobUsage.input;
+    const outputTokens = jobUsage.output;
+    const cost = jobUsage.costUsd;
 
     return {
       inputTokens,
@@ -2874,7 +3310,7 @@ export default class YTSummarizerPlugin extends Plugin {
 
   async saveNoteForPlaylist(args: { title: string; url: string; category: string; folderName: string; channelName: string; publishDate: string; sections: SummarySections; model: string }): Promise<string> {
     const { title, url, category, folderName, channelName, publishDate, sections, model } = args;
-    const today = new Date().toISOString().split("T")[0];
+    const today = localDateString();
     const date = publishDate || "動画公開日不明";
     const baseFolder = normalizePath(this.settings.outputFolder.replace(/^\/+|\/+$/g, ""));
 
@@ -3084,7 +3520,7 @@ ${CLEANUP_LENGTH_SPOKEN}
 
 ${PROMPT_PRESERVATION_RULES}`;
   const cleanupSpec = hasDescription && isLastPart
-    ? `${cleanupBase}\n\n概要欄に文字起こしと重複しない情報（URL・日付・参考文献・補足情報など）がある場合のみ「## 概要欄」セクションを末尾に追加し、その重複しない情報のみを箇条書き（"* "形式）で書いてください。重複する内容のみの場合は概要欄セクションを省略すること。`
+    ? `${cleanupBase}\n\n概要欄に文字起こしと重複しない情報（URL・日付・参考文献・補足情報など）がある場合のみ「## 概要欄」セクションを末尾に追加し、その重複しない情報のみを箇条書き（"* "形式）で書いてください。概要欄のURLはMarkdownリンクにせず、リンク先と表示文字列が同じHTMLアンカー（例: <a href="https://example.com">https://example.com</a>）で記載してください。重複する内容のみの場合は概要欄セクションを省略すること。`
     : `${cleanupBase}\n\n「## 概要欄」見出しは追加しないこと。`;
   const conflictBlock = conflictNote
     ? `【字幕の数字矛盾検出ログ】\n${conflictNote}\n\n`
@@ -3109,6 +3545,53 @@ ${SECTIONS_SPEC.replace("{CLEANUP_SPEC}", cleanupSpec)}
 - 区切り行（---SECTION:清書---）を必ずそのまま出力してください。
 - 動画外の知識を使ってはいけません。
 - 出力は必ず日本語で書いてください（素材が日本語以外の場合は日本語に翻訳した上で清書すること）。
+`;
+}
+
+const VIDEO_URL_COMMON_RULES = `添付された動画（音声・映像・画面に表示された文字）と概要欄に含まれている情報のみを使うこと。動画外の知識・補足情報は一切加えないこと。数字・日付・固有名詞・年号は必ず概要欄の記載を正として照合し、概要欄と一致する形で出力すること。概要欄に記載がない場合のみ、その数字・日付・固有名詞・年号に限って動画内で話された・表示された表記を使うこと。相対的な時間表現（去年・今年・先月・今月・〇〇以来 等）は、概要欄に絶対年号の記載がある場合は必ずその年号に置き換えて出力すること。概要欄に年号がない場合は、その時間表現に限って動画内の表現をそのまま使うこと。概要欄に数字・金額・パーセント・年号が記載されている場合は、動画より概要欄の数値を絶対優先すること。この動画には字幕が無いため、聞き取りが不確かな数字・固有名詞・専門用語は推測で補完せず、清書内に⚠️マークを付けて注意を促すこと。なお、ここでの「そのまま使う」は数字・日付・固有名詞・年号の表記についての指示であり、発話を逐語で書き起こしてよいという意味ではない。`;
+
+const CLEANUP_LENGTH_VIDEO = `【分量】話された内容を逐語で書き起こした場合の半分以下を目安にすること。発話を書き起こしただけの状態は清書ではない。`;
+
+/** 字幕なし動画用: 動画そのもの（Geminiに fileData で添付）を素材にした清書プロンプト */
+function buildVideoUrlPrompt(args: {
+  title: string;
+  url: string;
+  description: string;
+}): string {
+  const { title, url, description } = args;
+  const hasDescription = description.length > 0;
+  const descriptionBlock = hasDescription
+    ? `【概要欄】\n${description}\n`
+    : `【概要欄】（なし）\n`;
+  const cleanupBase = `添付された動画の内容を、読み物として通用する日本語の文章に清書してください。清書とは「発話を書き起こすこと」ではなく、「不要な発話を削って読める文章に書き直すこと」です。
+
+${CLEANUP_REMOVAL_SPOKEN}
+
+${CLEANUP_STYLE_RULES}
+
+${CLEANUP_LENGTH_VIDEO}
+
+${PROMPT_PRESERVATION_RULES}`;
+  const cleanupSpec = hasDescription
+    ? `${cleanupBase}\n\n概要欄に動画の内容と重複しない情報（URL・日付・参考文献・補足情報など）がある場合のみ「## 概要欄」セクションを末尾に追加し、その重複しない情報のみを箇条書き（"* "形式）で書いてください。概要欄のURLはMarkdownリンクにせず、リンク先と表示文字列が同じHTMLアンカー（例: <a href="https://example.com">https://example.com</a>）で記載してください。重複する内容のみの場合は概要欄セクションを省略すること。`
+    : `${cleanupBase}\n\n「## 概要欄」見出しは追加しないこと。`;
+
+  return `あなたはYouTube動画の清書を行うアシスタントです。この動画には字幕（文字起こし）がないため、添付された動画そのもの（音声・映像）を視聴して清書を生成してください。
+
+【共通ルール（厳守）】
+${VIDEO_URL_COMMON_RULES}
+
+【動画タイトル】${title}
+【URL】${url}
+${descriptionBlock}
+---
+
+${SECTIONS_SPEC.replace("{CLEANUP_SPEC}", cleanupSpec)}
+
+【最終確認】
+- 区切り行（---SECTION:清書---）を必ずそのまま出力してください。
+- 動画外の知識を使ってはいけません。
+- 出力は必ず日本語で書いてください（動画が日本語以外の場合は日本語に翻訳した上で清書すること）。
 `;
 }
 
@@ -3196,8 +3679,8 @@ ${SECTIONS_SPEC.replace("{CLEANUP_SPEC}", cleanupSpec)}
 `;
 }
 
-const KINDLE_SOURCE_FOLDER = "Source/Obsidian/Kindle";
-const KINDLE_OUTPUT_FOLDER = "Source/Obsidian/Kindle清書";
+const KINDLE_SOURCE_FOLDER = "02 Source/Obsidian/Kindle";
+const KINDLE_OUTPUT_FOLDER = "02 Source/Obsidian/Kindle清書";
 const KINDLE_CHUNK_CHARS = 9000;
 
 function stripYamlFrontmatter(text: string): string {
@@ -4950,6 +5433,21 @@ class YTSummarizerSettingTab extends PluginSettingTab {
           .setValue(String(clampPlaylistConcurrency(this.plugin.settings.playlistConcurrency)))
           .onChange(async (value) => {
             this.plugin.settings.playlistConcurrency = clampPlaylistConcurrency(Number(value));
+            await this.plugin.saveSettings();
+          });
+      });
+    new Setting(containerEl)
+      .setName("処理本数の上限")
+      .setDesc("再生リストを清書するとき、1回で処理する本数の上限です。処理済みを除いた未処理の先頭から、この本数だけ処理します。0 または空欄で上限なし（未処理を全部処理）。")
+      .addText((text) => {
+        text.inputEl.type = "number";
+        text.inputEl.min = "0";
+        text.inputEl.style.width = "80px";
+        text
+          .setPlaceholder("0")
+          .setValue(String(clampPlaylistMaxItems(this.plugin.settings.playlistMaxItems)))
+          .onChange(async (value) => {
+            this.plugin.settings.playlistMaxItems = clampPlaylistMaxItems(Number(value));
             await this.plugin.saveSettings();
           });
       });

@@ -1,6 +1,9 @@
 # Obsidian plugin settings — contains API keys and proxy credentials
 data.json
 
+# YouTube login cookies for get_playlist.py (Watch Later etc.)
+cookies.txt
+
 # Build output (regenerate: npx esbuild src/main.ts ...)
 main.js
 

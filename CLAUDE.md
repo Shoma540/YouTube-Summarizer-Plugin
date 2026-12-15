@@ -124,9 +124,11 @@ Select-String -Path ".\main.js" -Pattern "openaiApiKey" | Select-Object -First 3
   "minAppVersion": "1.0.0",
   "description": "YouTube, articles, text, and files cleaner for Obsidian",
   "author": "Custom",
-  "isDesktopOnly": true
+  "isDesktopOnly": false
 }
 ```
+
+> 2026-12-05: スマホ対応のためユーザー承認のうえ `isDesktopOnly` を `false` に変更。`child_process` / `https` はトップレベルでimportせず `nodeRequire()` でデスクトップ時のみ読む（トップレベルに戻すとスマホで起動しなくなる）。スマホ（`Platform.isDesktopApp === false`）では、API呼び出しは `requestUrl`、YouTube字幕は `fetchYouTubeMobile()`（YouTubeプレーヤーAPI直叩き・数字矛盾チェックなし・公開日不明）、記事は `fetchArticleMobile()`（DOMParser版 article_fetcher）を使う。再生リストはPC専用。
 
 ---
 
