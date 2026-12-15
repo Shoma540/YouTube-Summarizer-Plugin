@@ -151,7 +151,10 @@ function cancellableRequest(
         try {
           finish(undefined, { status: res.statusCode || 0, json: JSON.parse(text) });
         } catch (err) {
-          finish(err instanceof Error ? err : new Error(String(err)));
+          // HTMLのエラーページ（502/503など）が返ると JSON.parse が失敗する。原因が分かるようHTTPステータスと冒頭を添える
+          const snippet = text.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+          const reason = err instanceof Error ? err.message : String(err);
+          finish(new Error(`APIの応答をJSONとして読めませんでした（HTTP ${res.statusCode || "不明"}）: ${snippet || reason}`));
         }
       });
     });
@@ -563,6 +566,55 @@ function formatExcludedCounts(membersOnly: number, unavailable: number): string 
 const RETRY_BASE_DELAY_MS = 2000;
 const RETRY_RATE_LIMIT_BASE_DELAY_MS = 15000;
 const RETRY_MAX_DELAY_MS = 60000;
+
+type ErrorNoticeSource = "youtube" | "article" | "text" | "file" | "kindle";
+
+/** 清書失敗時のNotice文言を原因別に組み立てる（回数制限・入力過大・APIキー・混雑・通信など） */
+function buildErrorNotice(message: string, source: ErrorNoticeSource): { text: string; duration: number } {
+  const m = message || "";
+  const detail = m.length > 160 ? `${m.slice(0, 160)}…` : m;
+  const withDetail = (head: string) => ({ text: `${head}\n（詳細: ${detail}）`, duration: 12000 });
+  const shortenHint: Record<ErrorNoticeSource, string> = {
+    youtube: "テキスト入力欄に分割して貼り付けるか、短い動画で試してください。",
+    article: "記事をテキスト入力欄に分割して貼り付けて試してください。",
+    text: "テキストを分割して、何回かに分けて清書してください。",
+    file: "PDFのページ数や画像サイズを減らすか、分割して試してください。",
+    kindle: "少し待ってからもう一度実行してください。",
+  };
+  if (/tokens per minute|input tokens per minute|TPM/i.test(m)) {
+    return withDetail(`❌ 1分間に送れるトークン量の上限を超えました。少し待ってから再実行してください。\n入力が長い場合は：${shortenHint[source]}`);
+  }
+  if (/prompt is too long|context length|context window|maximum context|too many tokens|exceeds the maximum number of tokens|input token count|request too large|HTTP 413/i.test(m)) {
+    return withDetail(`❌ 入力が長すぎて、モデルが一度に受け取れる量を超えました。\n${shortenHint[source]}`);
+  }
+  if (/insufficient_quota|credit balance|billing|quota exceeded|exceeded your current quota/i.test(m)) {
+    return withDetail("❌ APIの利用枠・残高が足りません。各サービスの管理画面で残高や上限を確認してください。");
+  }
+  if (isRateLimitMessage(m)) {
+    return withDetail("❌ APIの回数制限（429）に達しました。1〜2分待ってから再実行するか、設定画面の優先順位に別のモデルを入れてください。");
+  }
+  if (/HTTP 40[13]|invalid x-api-key|API key not valid|invalid_api_key|invalid api key|authentication|permission_denied|PERMISSION_DENIED|unauthorized/i.test(m)) {
+    return withDetail("❌ APIキーが無効か、権限がありません。設定画面でAPIキーを確認してください。");
+  }
+  if (/使えるモデルがありません/.test(m)) {
+    return { text: `❌ ${m}`, duration: 10000 };
+  }
+  if (/HTTP 5(00|02|03|04|29)|overloaded|UNAVAILABLE|temporarily unavailable|server error/i.test(m)) {
+    return withDetail("❌ AIサービス側が混雑しているか、一時的に止まっています。少し待ってから再実行してください。");
+  }
+  if (/blockReason|finishReason: (SAFETY|PROHIBITED_CONTENT|BLOCKLIST|RECITATION|SPII)/i.test(m)) {
+    return withDetail("❌ モデルの安全フィルタなどで本文が返りませんでした。別のモデルを優先順位1にして試してください。");
+  }
+  if (/ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network/i.test(m)) {
+    return withDetail("❌ 通信エラーでAIサービスに接続できませんでした。ネットワークを確認して再実行してください。");
+  }
+  return { text: `❌ エラー: ${m}`, duration: 8000 };
+}
+
+function showErrorNotice(message: string, source: ErrorNoticeSource): void {
+  const n = buildErrorNotice(message, source);
+  new Notice(n.text, n.duration);
+}
 
 function isRateLimitMessage(message: string): boolean {
   return /rate limit|rate_limit|RESOURCE_EXHAUSTED|429|tokens per minute|レート制限/i.test(message || "");
@@ -1007,9 +1059,12 @@ async function callAnthropic(
     controller,
   );
   const data = res.json;
-  if (data.error) throw new Error(`Claude API エラー: ${data.error.message}`);
+  if (data.error) {
+    const isRateLimit = res.status === 429 || data.error.type === "rate_limit_error";
+    throw new Error(`Claude API エラー（HTTP ${res.status}）: ${data.error.message}${isRateLimit ? "（rate limit）" : ""}`);
+  }
   if (!data.content || !data.content[0] || typeof data.content[0].text !== "string") {
-    throw new Error("Claude API から想定外のレスポンスが返りました");
+    throw new Error(`Claude API から想定外のレスポンスが返りました（HTTP ${res.status}、stop_reason: ${data.stop_reason ?? "なし"}）`);
   }
   const usage = data.usage || {};
   return {
@@ -1056,11 +1111,20 @@ async function callGemini(
   const data = res.json;
   if (data.error) {
     const isRateLimit = res.status === 429 || data.error.status === "RESOURCE_EXHAUSTED";
-    throw new Error(`Gemini API エラー: ${data.error.message}${isRateLimit ? "（rate limit）" : ""}`);
+    throw new Error(`Gemini API エラー（HTTP ${res.status}）: ${data.error.message}${isRateLimit ? "（rate limit）" : ""}`);
   }
   const candidateText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
   if (typeof candidateText !== "string") {
-    throw new Error("Gemini API から想定外のレスポンスが返りました");
+    // 安全フィルタ等で本文が返らないときは finishReason（候補側）/ blockReason（プロンプト側）に理由が入る
+    const finishReason = data?.candidates?.[0]?.finishReason;
+    const blockReason = data?.promptFeedback?.blockReason;
+    const reasons = [
+      `HTTP ${res.status}`,
+      finishReason ? `finishReason: ${finishReason}` : "",
+      blockReason ? `blockReason: ${blockReason}` : "",
+      !data?.candidates?.length ? "候補なし" : "",
+    ].filter(Boolean).join("、");
+    throw new Error(`Gemini API から本文が返りませんでした（${reasons}）`);
   }
   const usage = data.usageMetadata || {};
   return {
@@ -1112,7 +1176,7 @@ async function callOpenAI(
   const data = res.json;
   if (data.error) {
     const isRateLimit = res.status === 429 || data.error.code === "rate_limit_exceeded";
-    throw new Error(`OpenAI API エラー: ${data.error.message}${isRateLimit ? "（rate limit）" : ""}`);
+    throw new Error(`OpenAI API エラー（HTTP ${res.status}）: ${data.error.message}${isRateLimit ? "（rate limit）" : ""}`);
   }
   const outputText = Array.isArray(data.output)
     ? data.output
@@ -1120,7 +1184,7 @@ async function callOpenAI(
       .find((c: { type?: string; text?: string }) => c?.type === "output_text")?.text
     : undefined;
   if (typeof outputText !== "string") {
-    throw new Error("OpenAI API から想定外のレスポンスが返りました");
+    throw new Error(`OpenAI API から想定外のレスポンスが返りました（HTTP ${res.status}、status: ${data.status ?? "なし"}）`);
   }
   const usage = data.usage || {};
   return {
@@ -1189,14 +1253,17 @@ async function callModelWithFallback(
     openai: settings.openaiApiKey,
   };
 
-  let lastError: unknown = null;
+  // 実際に呼んで失敗したモデルのエラーと、APIキー未設定で飛ばしたモデルは分けて持つ。
+  // （スキップの文言で本当の失敗理由を上書きしないため）
+  const failures: Array<{ label: string; error: unknown }> = [];
+  const skipped: string[] = [];
   let failedLabel = "";
   for (const modelId of candidates) {
     controller?.throwIfAborted();
     const info = getModelInfo(modelId);
     const apiKey = apiKeyForProvider[info.provider];
     if (!apiKey) {
-      lastError = new Error(`${info.label} の APIキーが未設定のためスキップしました`);
+      skipped.push(info.label);
       logCallback?.(`⚠️ ${info.label}（${modelId}）: APIキーが未設定のためスキップ`);
       failedLabel = info.label;
       continue;
@@ -1217,18 +1284,28 @@ async function callModelWithFallback(
     } catch (err) {
       // 停止はフォールバック対象外。次のモデルに進まずそのまま抜ける。
       if (isAbortedError(err)) throw err;
-      lastError = err;
+      failures.push({ label: info.label, error: err });
       console.error(`[YTSummarizer] ${modelId} 呼び出し失敗`, err);
       logCallback?.(`⚠️ ${info.label}（${modelId}）の呼び出しに失敗: ${summarizeErrorForLog(err, settings)}`);
       failedLabel = info.label;
     }
   }
-  if (lastError instanceof Error) {
-    // 呼び出し元の画面ログやNoticeにもエラー文がそのまま出るため、秘密の値を伏せたものに差し替える
-    lastError.message = redactSecrets(lastError.message, settings);
-    throw lastError;
+  // 呼び出し元の画面ログやNoticeにもエラー文がそのまま出るため、秘密の値は伏せたものだけを載せる
+  const skippedNote = skipped.length > 0 ? `（APIキー未設定でスキップ: ${skipped.join("・")}）` : "";
+  if (failures.length === 0) {
+    throw new Error(`使えるモデルがありません${skippedNote}。設定画面でAPIキーを入力してください`);
   }
-  throw new Error(redactSecrets(String(lastError), settings));
+  if (failures.length === 1) {
+    const only = failures[0];
+    const message = `${only.label}: ${redactSecrets(only.error instanceof Error ? only.error.message : String(only.error), settings)}${skippedNote}`;
+    if (only.error instanceof Error) {
+      only.error.message = message;
+      throw only.error;
+    }
+    throw new Error(message);
+  }
+  const detail = failures.map((f) => `${f.label}: ${summarizeErrorForLog(f.error, settings)}`).join(" / ");
+  throw new Error(`すべてのモデルで失敗しました — ${detail}${skippedNote}`);
 }
 
 interface TranscriptResult {
@@ -1441,8 +1518,8 @@ export default class YTSummarizerPlugin extends Plugin {
   }
 
   async executeModalResult(result: ModalResult) {
-    // 停止ボタン付きで走らせる場合はモーダルが controller を持つ。
-    // テキスト・ファイルモードはモーダルを閉じてしまうので、ここで作ってコマンドから止められるようにする。
+    // モーダルから走らせる場合（全モード）はモーダルが controller を持つ。
+    // controller なしで呼ばれた場合に備えて、ここでも作ってコマンドから止められるようにする。
     const ownedRun = result.controller ? null : this.beginRun();
     const run = (result.controller ?? ownedRun) as RunController;
     try {
@@ -1487,12 +1564,12 @@ export default class YTSummarizerPlugin extends Plugin {
     }
 
     if (!trimmedUrl && pdfs.length > 0) {
-      await this.summarizePdf({ pdfs, category, folderName, titleInput, controller: run, logCallback });
+      await this.summarizePdf({ pdfs, category, folderName, titleInput, controller: run, logCallback, doneCallback });
       return;
     }
 
     if (!trimmedUrl && trimmedText) {
-      await this.summarizeText({ text: trimmedText, category, folderName, titleInput, controller: run, logCallback });
+      await this.summarizeText({ text: trimmedText, category, folderName, titleInput, controller: run, logCallback, doneCallback });
       return;
     }
 
@@ -1651,11 +1728,7 @@ export default class YTSummarizerPlugin extends Plugin {
         }
       } else {
         const message = err instanceof Error ? err.message : String(err);
-        if (message.includes("rate limit") || message.includes("tokens per minute")) {
-          new Notice("❌ エラー: 入力が長すぎます（1分間のトークン上限を超えました）。\nテキスト入力欄に分割して貼り付けるか、短い動画で試してください。", 10000);
-        } else {
-          new Notice(`❌ エラー: ${message}`, 8000);
-        }
+        showErrorNotice(message, "youtube");
       }
       log(`[1/1] ❌ 失敗：${err instanceof Error ? err.message : String(err)}`);
       doneCallback?.(null);
@@ -2059,11 +2132,7 @@ export default class YTSummarizerPlugin extends Plugin {
       }
       const message = err instanceof Error ? err.message : String(err);
       console.error("[YTSummarizer]", err);
-      if (message.includes("rate limit") || message.includes("tokens per minute")) {
-        new Notice("❌ エラー: 入力が長すぎます（1分間のトークン上限を超えました）。\nテキスト入力欄に分割して貼り付けるか、短い動画で試してください。", 10000);
-      } else {
-        new Notice(`❌ エラー: ${message}`, 8000);
-      }
+      showErrorNotice(message, "article");
       log(`[1/1] ❌ 失敗：${message}`);
       doneCallback?.(null);
     }
@@ -2290,8 +2359,10 @@ export default class YTSummarizerPlugin extends Plugin {
     return filePath;
   }
 
-  async summarizeText(args: { text: string; category: string; folderName: string; titleInput: string; controller: RunController; logCallback?: (msg: string) => void }) {
-    const { text, category, folderName, titleInput, controller, logCallback } = args;
+  async summarizeText(args: { text: string; category: string; folderName: string; titleInput: string; controller: RunController; logCallback?: (msg: string) => void; doneCallback?: (savedPath: string | null) => void }) {
+    const { text, category, folderName, titleInput, controller, logCallback, doneCallback } = args;
+    logCallback?.(`[1/1] 処理開始：${titleInput || "テキスト"}`);
+    logCallback?.("🤖 優先モデルで清書中...");
     // 成功したAPI呼び出しの使用量（途中で失敗・停止しても、成功分は累計に足す）
     const jobUsage = new UsageTracker();
     const progress = new ProgressNotice();
@@ -2313,7 +2384,9 @@ export default class YTSummarizerPlugin extends Plugin {
       jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
       progress.hide();
 
-      await this.saveTextNote({
+      logCallback?.(`🤖 清書完了（${getModelLabel(summary.modelUsed)}）`);
+      logCallback?.("💾 保存中...");
+      const savedPath = await this.saveTextNote({
         text,
         category: classification.category,
         folderName,
@@ -2337,20 +2410,24 @@ export default class YTSummarizerPlugin extends Plugin {
         `今回: $${cost.toFixed(4)}（約${(cost * USD_TO_JPY).toFixed(1)}円）\n` +
         `累計: $${cumulativeUsd.toFixed(4)}（約${(cumulativeUsd * USD_TO_JPY).toFixed(1)}円）`;
       new Notice(noticeText, 10000);
+      logCallback?.(`💾 保存しました: ${savedPath}`);
+      logCallback?.(`今回: $${cost.toFixed(4)}（約${(cost * USD_TO_JPY).toFixed(1)}円） / 累計: $${cumulativeUsd.toFixed(4)}（約${(cumulativeUsd * USD_TO_JPY).toFixed(1)}円）`);
+      logCallback?.("[1/1] ✅ 完了");
+      doneCallback?.(savedPath);
     } catch (err: unknown) {
       progress.hide();
-      await this.commitPartialUsage(jobUsage);
+      await this.commitPartialUsage(jobUsage, logCallback);
       if (isAbortedError(err)) {
         new Notice("⏹️ 清書を停止しました", 5000);
+        logCallback?.("[1/1] ⏹️ 停止しました");
+        doneCallback?.(null);
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
       console.error("[YTSummarizer]", err);
-      if (message.includes("rate limit") || message.includes("tokens per minute")) {
-        new Notice("❌ エラー: 入力が長すぎます（1分間のトークン上限を超えました）。\nテキスト入力欄に分割して貼り付けるか、短い動画で試してください。", 10000);
-      } else {
-        new Notice(`❌ エラー: ${message}`, 8000);
-      }
+      showErrorNotice(message, "text");
+      logCallback?.(`[1/1] ❌ 失敗：${message}`);
+      doneCallback?.(null);
     }
   }
 
@@ -2439,10 +2516,13 @@ export default class YTSummarizerPlugin extends Plugin {
       source: "テキスト",
     });
     await this.app.workspace.getLeaf("tab").openFile(file);
+    return filePath;
   }
 
-  async summarizePdf(args: { pdfs: AttachedPdf[]; category: string; folderName: string; titleInput: string; controller: RunController; logCallback?: (msg: string) => void }) {
-    const { pdfs, category, folderName, titleInput, controller, logCallback } = args;
+  async summarizePdf(args: { pdfs: AttachedPdf[]; category: string; folderName: string; titleInput: string; controller: RunController; logCallback?: (msg: string) => void; doneCallback?: (savedPath: string | null) => void }) {
+    const { pdfs, category, folderName, titleInput, controller, logCallback, doneCallback } = args;
+    logCallback?.(`[1/1] 処理開始：${titleInput || pdfs[0]?.name || "添付ファイル"}`);
+    logCallback?.(`🤖 優先モデルで添付ファイルを清書中（ファイル${pdfs.length}件）...`);
     // 成功したAPI呼び出しの使用量（途中で失敗・停止しても、成功分は累計に足す）
     const jobUsage = new UsageTracker();
     const progress = new ProgressNotice();
@@ -2470,7 +2550,9 @@ export default class YTSummarizerPlugin extends Plugin {
       jobUsage.add(classification.modelUsed, classification.usage.input, classification.usage.output);
       progress.hide();
 
-      await this.savePdfNote({
+      logCallback?.(`🤖 清書完了（${getModelLabel(summary.modelUsed)}）`);
+      logCallback?.("💾 保存中...");
+      const savedPath = await this.savePdfNote({
         title: finalTitle,
         category: classification.category,
         folderName,
@@ -2493,20 +2575,24 @@ export default class YTSummarizerPlugin extends Plugin {
         `今回: $${cost.toFixed(4)}（約${(cost * USD_TO_JPY).toFixed(1)}円）\n` +
         `累計: $${cumulativeUsd.toFixed(4)}（約${(cumulativeUsd * USD_TO_JPY).toFixed(1)}円）`;
       new Notice(noticeText, 10000);
+      logCallback?.(`💾 保存しました: ${savedPath}`);
+      logCallback?.(`今回: $${cost.toFixed(4)}（約${(cost * USD_TO_JPY).toFixed(1)}円） / 累計: $${cumulativeUsd.toFixed(4)}（約${(cumulativeUsd * USD_TO_JPY).toFixed(1)}円）`);
+      logCallback?.("[1/1] ✅ 完了");
+      doneCallback?.(savedPath);
     } catch (err: unknown) {
       progress.hide();
-      await this.commitPartialUsage(jobUsage);
+      await this.commitPartialUsage(jobUsage, logCallback);
       if (isAbortedError(err)) {
         new Notice("⏹️ 清書を停止しました", 5000);
+        logCallback?.("[1/1] ⏹️ 停止しました");
+        doneCallback?.(null);
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
       console.error("[YTSummarizer]", err);
-      if (message.includes("rate limit") || message.includes("tokens per minute")) {
-        new Notice("❌ エラー: 入力が長すぎます（1分間のトークン上限を超えました）。\nPDFのページ数や画像サイズを減らすか、分割して試してください。", 10000);
-      } else {
-        new Notice(`❌ エラー: ${message}`, 8000);
-      }
+      showErrorNotice(message, "file");
+      logCallback?.(`[1/1] ❌ 失敗：${message}`);
+      doneCallback?.(null);
     }
   }
 
@@ -2576,6 +2662,7 @@ export default class YTSummarizerPlugin extends Plugin {
       source: "ファイル",
     });
     await this.app.workspace.getLeaf("tab").openFile(file);
+    return filePath;
   }
 
   async summarizeKindle(args: {
@@ -2708,11 +2795,7 @@ export default class YTSummarizerPlugin extends Plugin {
       const message = err instanceof Error ? err.message : String(err);
       console.error("[YTSummarizer] Kindle清書に失敗", err);
       log(`❌ エラー: ${message}`);
-      if (message.includes("rate limit") || message.includes("tokens per minute")) {
-        new Notice("❌ エラー: 1分間のトークン上限を超えました。少し待ってからもう一度実行してください。", 10000);
-      } else {
-        new Notice(`❌ エラー: ${message}`, 8000);
-      }
+      showErrorNotice(message, "kindle");
       if (doneCallback) doneCallback(null);
     }
   }
@@ -3946,6 +4029,9 @@ class InputModal extends Modal {
   private submitBtnEl: HTMLButtonElement | null = null;
   private stopBtnEl: HTMLButtonElement | null = null;
   private runController: RunController | null = null;
+  /** 停止ボタンが押されたか / 実際に止まって「停止しました」を出したか（endRunningState で補う） */
+  private stopRequested = false;
+  private stopConfirmed = false;
   private isPlaylistFetched: boolean = false;
   private playlistFetchToken = 0;
   private playlistStats: PlaylistStats = { loaded: 0, saved: 0, unprocessed: 0, total: null, membersOnly: 0, unavailable: 0 };
@@ -4146,13 +4232,14 @@ class InputModal extends Modal {
     logArea.style.display = "none";
     logArea.style.maxHeight = "200px";
     logArea.style.overflowY = "auto";
-    logArea.style.background = "#1e1e1e";
+    logArea.style.background = "var(--background-secondary)";
+    logArea.style.border = "1px solid var(--background-modifier-border)";
     logArea.style.borderRadius = "4px";
     logArea.style.padding = "8px 10px";
     logArea.style.marginBottom = "10px";
     logArea.style.fontFamily = "var(--font-monospace, monospace)";
     logArea.style.fontSize = "0.8em";
-    logArea.style.color = "#d4d4d4";
+    logArea.style.color = "var(--text-normal)";
     logArea.style.userSelect = "text";
     (logArea.style as CSSStyleDeclaration & { webkitUserSelect: string }).webkitUserSelect = "text";
     this.logAreaEl = logArea;
@@ -4174,9 +4261,10 @@ class InputModal extends Modal {
       const controller = this.runController;
       if (!controller || controller.isAborted) return;
       stopBtn.disabled = true;
-      stopBtn.textContent = "停止中...";
-      stopBtn.textContent = "⏹️ 停止処理中…";
-      this.appendLog("⏹️ 停止しました。実行中のPython処理とAI通信を中断しています。");
+      stopBtn.textContent = "⏹️ 停止中…";
+      this.stopRequested = true;
+      this.stopConfirmed = false;
+      this.appendLog("⏹️ 停止中…（実行中のPython処理とAI通信を中断しています。送信済みのAI通信は応答が返ってから止まります）");
       controller.abort();
     });
     const submit = () => {
@@ -4283,30 +4371,25 @@ class InputModal extends Modal {
       const finalFolderName = this.selectedFolderName;
       console.log(`[YTSummarizer] modal.submit: folderName="${finalFolderName}" directText.length=${t.length}`);
       const titleInput = this.playlistItems[0]?.titleInputEl?.value.trim() || "";
-      if (isUrlMode) {
-        const urlRun = this.beginRunningState();
-        if (!this.resolved) this.resolve(null);
-        this.resolved = true;
-        void this.plugin.executeModalResult({
-          url: u,
-          folderName: finalFolderName,
-          pdfs: selectedPdfs,
-          directText: t,
-          titleInput,
-          controller: urlRun,
-          logCallback: (msg: string) => this.appendLog(msg),
-          doneCallback: (savedPath: string | null) => {
-            this.endRunningState();
-            if (!savedPath) return;
-            this.close();
-          },
-        });
-        return;
-      }
-      const result = { url: u, folderName: finalFolderName, pdfs: selectedPdfs, directText: t, titleInput };
-      if (this.resolved) void this.plugin.executeModalResult(result);
-      else { this.resolved = true; this.resolve(result); }
-      this.close();
+      // URL・テキスト・ファイルのどのモードも、モーダルを開いたままログを流す。
+      // 閉じるのは成功（savedPath あり）のときだけ。失敗・停止では入力を残したままボタンを戻す。
+      const singleRun = this.beginRunningState();
+      if (!this.resolved) this.resolve(null);
+      this.resolved = true;
+      void this.plugin.executeModalResult({
+        url: u,
+        folderName: finalFolderName,
+        pdfs: [...selectedPdfs],
+        directText: t,
+        titleInput,
+        controller: singleRun,
+        logCallback: (msg: string) => this.appendLog(msg),
+        doneCallback: (savedPath: string | null) => {
+          this.endRunningState();
+          if (!savedPath) return;
+          this.close();
+        },
+      });
     };
     submitBtn.addEventListener("click", submit);
 
@@ -5026,6 +5109,8 @@ class InputModal extends Modal {
   private beginRunningState(): RunController {
     const controller = this.plugin.beginRun();
     this.runController = controller;
+    this.stopRequested = false;
+    this.stopConfirmed = false;
     if (this.logAreaEl) this.logAreaEl.style.display = "block";
     if (this.copyLogBtnEl) this.copyLogBtnEl.style.display = "block";
     if (this.submitBtnEl) {
@@ -5042,6 +5127,10 @@ class InputModal extends Modal {
 
   /** 清書終了時（完了・失敗・停止いずれも）：ボタンを元に戻す。 */
   private endRunningState() {
+    // 停止ボタンを押したのに、処理側が「停止しました」を出さずに終わった場合はここで出す（実際に止まった後）
+    if (this.stopRequested && !this.stopConfirmed) this.appendLog("⏹️ 停止しました");
+    this.stopRequested = false;
+    this.stopConfirmed = false;
     if (this.runController) {
       this.plugin.endRun(this.runController);
       this.runController = null;
@@ -5056,8 +5145,16 @@ class InputModal extends Modal {
 
   private appendLog(msg: string) {
     if (!this.logAreaEl) return;
-    const line = this.logAreaEl.createEl("div");
-    line.textContent = msg;
+    const isError = /❌|⛔/.test(msg);
+    const isWarn = !isError && /⚠️/.test(msg);
+    const line = this.logAreaEl.createEl("div", { cls: "yt-summarizer-log-line" });
+    if (isError) line.addClass("is-error");
+    else if (isWarn) line.addClass("is-warn");
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    line.createSpan({ cls: "yt-summarizer-log-time", text: `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())} ` });
+    line.createSpan({ text: msg });
+    if (this.stopRequested && msg.includes("停止しました")) this.stopConfirmed = true;
     this.logAreaEl.scrollTop = this.logAreaEl.scrollHeight;
   }
 

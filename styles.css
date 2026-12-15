@@ -382,3 +382,16 @@
   opacity: 0.6;
   cursor: default;
 }
+
+/* 処理ログ: テーマ追従の色。エラー・警告行と時刻 */
+.yt-summarizer-log-line.is-error {
+  color: var(--text-error);
+}
+
+.yt-summarizer-log-line.is-warn {
+  color: var(--text-warning, var(--color-orange));
+}
+
+.yt-summarizer-log-time {
+  color: var(--text-faint);
+}

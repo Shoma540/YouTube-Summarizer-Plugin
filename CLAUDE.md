@@ -62,7 +62,7 @@ Select-String -Path ".\main.js" -Pattern "openaiApiKey" | Select-Object -First 3
 
 - `claudeApiKey`・`geminiApiKey`・`openaiApiKey` がそれぞれ3件以上 → 正常
 - 見覚えのない別プラグイン由来の文字列が出る → 別プラグイン混入。即再ビルド
-- main.js サイズ: 255〜265KB前後が正常（2026-12時点。それ以前は205KB前後、清書プロンプト強化前は195KB前後、Gemini/OpenAI対応前は80KB前後だった）
+- main.js サイズ: 255〜275KB前後が正常（2026-12-15時点で264KB。それ以前は205KB前後、清書プロンプト強化前は195KB前後、Gemini/OpenAI対応前は80KB前後だった）
 
 ---
 
@@ -100,7 +100,7 @@ Select-String -Path ".\main.js" -Pattern "openaiApiKey" | Select-Object -First 3
 ### UI・DOM操作
 - ボタンテキスト更新は `textContent =` で行う（`setText()` 禁止・イベントリスナーが消えるため）
 - 清書モーダルにカテゴリ欄は置かない（カテゴリは設定画面で管理し、保存前に自動分類する）
-- URLモード（単一動画・記事）・再生リスト・Kindleは、送信後もモーダルを開いたままログエリアに進捗を出す。モーダルを閉じるのは`doneCallback`で成功パスを受け取ったときだけ（失敗時は閉じずにボタンを戻す）
+- すべてのモード（URL＝単一動画・記事／テキスト／ファイル／再生リスト／Kindle）で、送信後もモーダルを開いたままログエリアに進捗を出す。モーダルを閉じるのは`doneCallback`で成功パス（保存先パス）を受け取ったときだけ。失敗・停止時は閉じずに入力（URL・テキスト・添付ファイル）を残したままボタンを「清書開始 ▶」に戻す（2026-12-15からテキスト・ファイルも同じ。以前はこの2モードだけ送信と同時にモーダルを閉じていた）
 - フォルダー名ドロップダウン: `new Menu()` は使わない。カスタムdiv（position: fixed）で実装。
   - CSSクラス: `.yt-summarizer-custom-dropdown-list`
   - 開閉時に `getBoundingClientRect()` でボタン座標を取得して top/left を動的にセット
@@ -196,6 +196,9 @@ USD_TO_JPY = 150
 - 実装は `callModelWithFallback()`（`src/main.ts`）。対応するプロバイダのAPIキーが未設定の候補は自動的にスキップする
 - 失敗・スキップ・切り替えは開発者コンソールに加えて画面のログ欄にも出す（`callModelWithFallback()` の6番目の引数 `logCallback`）。出す内容は「失敗したモデル名（ID）＋エラー文の要点（1行・200字まで）」と「次のモデルに切り替えます」。エラー文は `redactSecrets()` で設定済みのAPIキー・プロキシ認証情報、`sk-…`/`AIza…`/`key=`/`Bearer` などを `***` に伏せてから出す。最後に投げ直すエラーの message も伏せ字にしてあるため、呼び出し元のNotice・ログにも秘密の値は出ない
 - 新しく `callModelWithFallback()` を呼ぶ箇所を足すときは、そのモードの `logCallback` を必ず渡すこと（渡さないと失敗理由が画面に出ない）
+- 最後に投げるエラー: 実際に呼んで失敗したモデルのエラー（`failures`）と、APIキー未設定で飛ばしたモデル（`skipped`）は別々に持つ。スキップの文言で本当の失敗理由を上書きしないこと。1モデルだけ失敗→「モデル名: 元のエラー文（APIキー未設定でスキップ: …）」、複数失敗→「すべてのモデルで失敗しました — A: … / B: …」、全部スキップ→「使えるモデルがありません（…）」
+- API呼び出しのエラー文には HTTPステータスを入れる（`Claude API エラー（HTTP 429）: …` など）。Gemini が本文を返さないときは `finishReason` / `promptFeedback.blockReason` を、応答がJSONでない（HTMLのエラーページ等）ときは `cancellableRequest()` が HTTPステータスと本文冒頭を添える
+- 清書失敗時のNoticeは共通関数 `buildErrorNotice()` / `showErrorNotice(message, source)` で原因別の文言にする（1分間トークン上限 / 入力が長すぎる / 利用枠・残高 / 回数制限429 / APIキー無効 / 使えるモデルなし / サービス混雑 / 安全フィルタ / 通信エラー / その他）。各モードの catch で `message.includes("rate limit")` のような個別判定を書かないこと（以前は回数制限でも常に「入力が長すぎます」と出ていた）
 - コスト計算は実際に応答した `modelUsed` を使う（`calcCostUsd(summary.modelUsed, ...)`）。優先順位1のモデル名では計算しないこと（フォールバックが発生した場合に料金を誤計算するため）
 
 ---
@@ -347,6 +350,10 @@ Kindleの本
 [清書開始 ▶]   ※ 処理中は同じ位置が [■ 停止] に入れ替わる
 ```
 
+### 処理ログ欄（`.yt-summarizer-log-area`）
+- 色はObsidianのテーマ変数（背景 `--background-secondary`、文字 `--text-normal`、枠 `--background-modifier-border`）。固定色（旧 `#1e1e1e` / `#d4d4d4`）に戻さないこと（ライトテーマで浮くため）
+- `appendLog()` は各行（`.yt-summarizer-log-line`）の先頭に時刻（`HH:MM:SS`、`.yt-summarizer-log-time`）を付け、`❌`/`⛔` を含む行に `.is-error`（`--text-error`）、`⚠️` を含む行に `.is-warn`（`--text-warning`）を付ける。スタイルは `styles.css`
+
 ### キーバインド
 - `Enter` → 清書開始
 - `Shift+Enter` → 改行
@@ -357,7 +364,8 @@ Kindleの本
 - `requestUrl` は中断できないので、**送信済みの1リクエストは最後まで待つ**。止まるのはチャンクの区切り・リトライ待機・モデルのフォールバック切り替えなどのチェックポイント。Pythonスクリプトは子プロセスを `kill()` するので即死する。
 - 停止は `AbortedError` で伝える。`callModelWithFallback()` は `AbortedError` を**フォールバック対象にせず**そのまま投げ、`classifyCategory()` も握りつぶさずに再送出する。
 - 再生リスト・Kindleは停止時点までの結果を保存する（再生リストは未処理分を「停止したため未処理」として結果一覧に残す）。停止したときはログを読めるようモーダルを閉じない。
-- テキスト・ファイルモードはモーダルを閉じてしまうので、`runSummarize()` 側で `RunController` を作る。こちらはコマンドパレットの **「実行中の清書を停止」**（id: `stop-summarize`）から止める。このコマンドは `stopAllRuns()` で実行中の全ジョブを止める。
+- モーダルから走らせる処理は全モードともモーダル側（`beginRunningState()`）が `RunController` を持ち、「■ 停止」で止められる。`executeModalResult()` は controller なしで呼ばれた場合のみ自前で作る。コマンドパレットの **「実行中の清書を停止」**（id: `stop-summarize`）は `stopAllRuns()` で実行中の全ジョブを止める（モーダルを閉じてバックグラウンドで続いている処理もこちらで止める）。
+- 停止ボタンを押した時点ではログに「⏹️ 停止中…」だけを出し、ボタンも「⏹️ 停止中…」にする。「停止しました」は処理が実際に止まってから出す（各処理の停止パスが出す。出さずに終わった場合は `endRunningState()` が補う）。押した瞬間に「停止しました」と出さないこと（送信済みのAI通信は応答を待つので、実際にはまだ止まっていない）
 - 進捗Notice（`duration: 0`）は `ProgressNotice` で1本にまとめる。個別に `n1`/`n2`/`n3` を作ると途中で例外が出たとき後半のNoticeが消えずに残るため、`new Notice(..., 0)` を直接増やさないこと。
 
 ### ドロップダウンの動作
@@ -511,6 +519,7 @@ stdout: {"title": "...", "siteName": "...", "text": ""}
 
 ## 変更履歴
 
+- 2026-12-15: (1) `callModelWithFallback()` で、APIキー未設定のスキップが本当の失敗理由を上書きしていた問題を修正。エラー文にHTTPステータス、Geminiの `finishReason`/`blockReason`、JSON解析失敗時のHTTPステータスを入れた。(2) テキスト・ファイルモードも失敗・停止時にモーダルを閉じず入力を残すようにした（URLモードと同じ `doneCallback` 方式。`saveTextNote()`/`savePdfNote()` が保存先パスを返す）。(3) 失敗時Noticeを `buildErrorNotice()` に一本化し、回数制限（429）でも「入力が長すぎます」と出ていた問題を修正。(4) ログ欄の色をテーマ変数にし、行に時刻と `.is-error`/`.is-warn` を付けた。(5) 停止ボタンを押した瞬間に「停止しました」と出ていたのを「停止中…」→実際に止まってから「停止しました」に変更。プロンプト・`parseSections()`・保存フォーマットは不変
 - 2026-12-15: モデル呼び出しの失敗理由（モデル名・エラー要点、秘密の値は伏せ字）と次モデルへの切り替えを清書中の画面ログにも出すようにした（`callModelWithFallback()` に `logCallback` 引数、`redactSecrets()`/`summarizeErrorForLog()` を追加。テキスト・ファイル添付モードとカテゴリ分類にも `logCallback` を通した）。CLAUDE.md の旧 `gemini-2.5-flash` 表記を `gemini-3.5-flash-lite` に更新
 - 2026-10-18: 再生リスト動画の保存先を他のYouTube動画と同じチャンネル名フォルダーに統一。カテゴリ分類にも実際の保存先名を渡し、再生リスト取得後は誤解を招く手動保存先の行を隠してチャンネル別保存を表示。標準ビルドでNode組み込みの`https`を外部扱いにし、`main.js`を更新できるようにした。
 - 2026-09-20: **`MODEL_PRICING` の Claude Haiku 4.5 の単価を実際の料金に修正した。** `claude-haiku-4-5-20251001` を input $0.8/1M・output $4/1M としていたが、現行の公式料金は input $1.0/1M・output $5.0/1M（旧Haiku 3.5の$0.8/$4を引きずっていた）。Haiku で清書した分のコストが約25%過小計上されていた（`calcCostUsd()` が今回分・累計の両方に使うため、`data.json` の `totalCostUsd` に記録済みの過去分はそのまま。必要なら設定画面の累計リセットで作り直す）。料金定数以外は不変。
@@ -522,7 +531,7 @@ stdout: {"title": "...", "siteName": "...", "text": ""}
 - 2026-09-07: **長い素材が無警告で途中まで保存されていた問題を修正。** (1) 入力側: `buildVideoPrompt()` / `buildArticlePrompt()` / `buildTextPrompt()` の `substring(0, 30000)` を廃止し、`chunkLongText()`（`CLEANUP_CHUNK_CHARS = 12000` 文字、文の切れ目で分割）でチャンク化して、`summarizeVideoWithModel()` / `summarizeArticleWithModel()` / `summarizeTextWithModel()` がチャンクごとにAPIを呼び結果を連結する方式にした（Kindleと同じ方式）。2番目以降のチャンクには `buildChunkPartNote()` が「前後の範囲に触れない・導入とまとめを書かない」注意を入れる。`## 概要欄` セクションは最後のチャンクでのみ生成する。(2) 出力側: 出力上限を `8000` から `CLEANUP_MAX_TOKENS = 16000` に引き上げ、`LlmCallResult.truncated`（Anthropic `stop_reason==="max_tokens"` / Gemini `finishReason==="MAX_TOKENS"` / OpenAI `status==="incomplete"`）を追加。上限で切れた場合は `notifyCleanupTruncated()` がNoticeとログに警告を出す。従来は9,000字前後で無警告に切れていた。進捗ログのため `summarizeVideoWithModel()` / `summarizeArticleWithModel()` / `summarizeSingleVideoForPlaylist()` に `logCallback` を追加した。
 - 2026-09: 再生リストの同時処理数を設定画面から1〜4本で変更できるようにした（`settings.playlistConcurrency`、既定2。旧`Math.min(2, n)`ハードコードを廃止）。あわせて並列度を上げても安全に回るよう2点を修正: (1)`Index/受付.md`への追記を`receptionQueue`で直列化し、並列完了時に追記が上書きで消えるレースを解消、(2)再生リストのリトライ待ちを1秒固定から指数バックオフ+ジッター（通常2秒→4秒、レート制限15秒→30秒、上限60秒）に変更。さらに優先順位1以外のモデルで清書された場合に`⚠️ フォールバック：{モデル名}`をログに出すようにした（単価上昇の検知用）。処理フロー・プロンプト・パース・保存フォーマットは不変。
 - 2026-09: 保存先の行のレイアウトを修正。長い保存先名でドロップダウンボタンが横に伸び、`＋`/`✎`が次の行に折り返してしまっていた。行を `flex-wrap: nowrap` にし、ボタン側を折り返し可（`white-space:normal` / `overflow-wrap:anywhere` / `height:auto`）にして、保存先名は複数行で全文表示・`＋`/`✎`は常に名前の右隣に固定されるようにした。
-- 2026-09: 単一URL（YouTube動画・記事）でも再生リストと同じ処理ログを出すよう変更。従来は清書開始と同時にモーダルを閉じてNoticeだけで進捗を出していたが、URLモードではモーダルを開いたまま`yt-summarizer-log-area` にログを流し、完了時に`doneCallback`でモーダルを閉じる（失敗時はボタンを「清書開始 ▶」に戻して再実行可能）。`ModalResult`に`logCallback`/`doneCallback`を追加し、`runSummarize()`と`summarizeArticle()`が受け取る。ログ形式は再生リストに合わせた `[1/1] 処理開始：` / `[1/1] ✅ 完了：` / `[1/1] ❌ 失敗：`。併せて`saveNote()`/`saveArticleNote()`が保存先パスを返すようにした（`saveNoteForPlaylist()`と同じ）。テキスト・ファイル・Kindleモードの挙動は変更なし。4処理フローの「プロンプト構築 → API呼び出し → `parseSections()`」の外形は不変。
+- 2026-09: 単一URL（YouTube動画・記事）でも再生リストと同じ処理ログを出すよう変更。従来は清書開始と同時にモーダルを閉じてNoticeだけで進捗を出していたが、URLモードではモーダルを開いたまま`yt-summarizer-log-area` にログを流し、完了時に`doneCallback`でモーダルを閉じる（失敗時はボタンを「清書開始 ▶」に戻して再実行可能）。`ModalResult`に`logCallback`/`doneCallback`を追加し、`runSummarize()`と`summarizeArticle()`が受け取る。ログ形式は再生リストに合わせた `[1/1] 処理開始：` / `[1/1] ✅ 完了：` / `[1/1] ❌ 失敗：`。併せて`saveNote()`/`saveArticleNote()`が保存先パスを返すようにした（`saveNoteForPlaylist()`と同じ）。テキスト・ファイル・Kindleモードの挙動は変更なし（※テキスト・ファイルは2026-12-15に同じ方式へ変更）。4処理フローの「プロンプト構築 → API呼び出し → `parseSections()`」の外形は不変。
 - 2026-08: Gemini優先 + 3段階フォールバック機能を追加。`geminiApiKey`/`modelPriority`/`fallbackMode`を新設し、旧`model`単一選択を置き換え。API呼び出しを`callAnthropic()`/`callGemini()`/`callModelWithFallback()`に共通化（4処理フローの外形・プロンプト・パースロジックは不変）。この変更に伴い、旧CLAUDE.mdの「DEFAULT_SETTINGS構造・モデル料金定数は絶対にいじらない」ルールをユーザー承認のうえ解除し、本ファイルを新構成に合わせて更新した。
 - 2026-08: OpenAI(GPT-5.6ファミリー: sol/terra/luna)を3つ目のプロバイダとして追加。`openaiApiKey`を新設し、`callOpenAI()`(Responses API `/v1/responses`使用)を実装、`callModelWithFallback()`の分岐に組み込み。優先順位1〜3の選択肢にGPT-5.6系3モデルが追加され、Gemini/Claude/OpenAIを自由に混在・並び替え可能。
 - 2026-08: `article_fetcher.py`の`extract_site_name()`を修正。「サイト名｜記事タイトル」の並び(サイト名が先頭)で記事タイトル側を誤ってサイト名として返していたバグを修正し、先頭・末尾トークンのうち短い方を採用するよう変更。
