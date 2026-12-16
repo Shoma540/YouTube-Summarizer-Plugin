@@ -783,6 +783,8 @@ function stripMarkdownForSummary(markdown: string): string {
 function deriveOneLineSummary(title: string, cleanup: string): string {
   const candidates = cleanup
     .split(/\r?\n+/)
+    // 見出し・コードブロック・表の行は1行要約にしない
+    .filter((line) => !/^\s*(#{1,6}\s|```|\|)/.test(line))
     .map((line) => stripMarkdownForSummary(line.replace(/^[-*]\s+/, "")))
     .filter((line) => line.length >= 12 && !/^概要欄$|^清書$/.test(line));
   const summary = candidates[0] || title;
@@ -2441,6 +2443,9 @@ export default class YTSummarizerPlugin extends Plugin {
     const { text, category, controller, logCallback, usageTracker } = args;
     const chunks = chunkLongText(text, CLEANUP_CHUNK_CHARS);
     if (chunks.length === 0) throw new Error("入力テキストが空のため清書できません");
+    if (chunks.length > 1) {
+      logCallback?.(`📏 入力テキスト${text.length}字を${chunks.length}回に分けて清書します`);
+    }
 
     const parts: string[] = [];
     let inputTokens = 0;
@@ -2449,6 +2454,7 @@ export default class YTSummarizerPlugin extends Plugin {
     let truncated = false;
     for (let i = 0; i < chunks.length; i++) {
       controller?.throwIfAborted();
+      if (chunks.length > 1) logCallback?.(`🤖 清書中 ${i + 1}/${chunks.length}...`);
       const prompt = buildTextPrompt({ text: chunks[i], category, part: i + 1, totalParts: chunks.length });
       const result = await callModelWithFallback(this.settings, prompt, undefined, CLEANUP_MAX_TOKENS, controller, logCallback);
       // 成功した呼び出しは、この後のパースや後半チャンクで失敗しても料金を数えられるよう先に記録する
@@ -2460,7 +2466,7 @@ export default class YTSummarizerPlugin extends Plugin {
       modelUsed = result.modelUsed;
       if (result.truncated) truncated = true;
     }
-    if (truncated) notifyCleanupTruncated();
+    if (truncated) notifyCleanupTruncated(logCallback);
 
     return {
       sections: { cleanup: parts.join("\n\n") },
@@ -2608,7 +2614,7 @@ export default class YTSummarizerPlugin extends Plugin {
     const result = await callModelWithFallback(this.settings, prompt, pdfs, CLEANUP_MAX_TOKENS, controller, logCallback);
     usageTracker?.add(result.modelUsed, result.inputTokens, result.outputTokens);
     const parsed = parseSections(result.text, true, result.modelUsed);
-    if (result.truncated) notifyCleanupTruncated();
+    if (result.truncated) notifyCleanupTruncated(logCallback);
     return {
       sections: parsed.sections,
       extractedTitle: parsed.extractedTitle,
@@ -3456,7 +3462,7 @@ export default class YTSummarizerPlugin extends Plugin {
 
     const safeFolderName = sanitizeFileName(folderName || "");
     const safeChannelName = sanitizeFileName(channelName || "");
-    const baseName = sanitizeFileName(title || `video_${today}`);
+    const baseName = sanitizeFileName(title || "") || `video_${today}`;
     const targetFolderName = safeChannelName || safeFolderName;
     const targetFolder = targetFolderName
       ? normalizePath(`${baseFolder}/${targetFolderName}`)
@@ -3523,8 +3529,9 @@ function parseSections(rawText: string, expectTitle: boolean, modelId?: string):
     const m = text.match(re);
     if (!m) return "";
     let body = m[1].trim();
-    if (/^#{1,2}\s/.test(body)) {
-      body = body.replace(/^#{1,2}[^\n]*\n+/, "").trim();
+    // 先頭の「# タイトル」の繰り返しだけを外す。「## 見出し」は清書本文の最初の見出しなので消さない
+    if (/^#\s/.test(body)) {
+      body = body.replace(/^#[^\n]*\n+/, "").trim();
     }
     return body;
   };
