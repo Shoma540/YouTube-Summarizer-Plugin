@@ -365,13 +365,17 @@
   margin: 4px 0;
 }
 
-/* 停止ボタン: Obsidian標準の button:not(.clickable-icon) より強い指定にして、最初から赤で出す */
+/* 停止ボタン: Obsidian標準の button:not(.clickable-icon) より強い指定にして、最初から赤で出す。
+   ホバー・フォーカス・押下時も見た目を変えない（ホバー時の処理なし） */
 .yt-summarizer-modal button.yt-summarizer-stop-btn,
 .yt-summarizer-modal button.yt-summarizer-stop-btn:hover,
 .yt-summarizer-modal button.yt-summarizer-stop-btn:focus,
 .yt-summarizer-modal button.yt-summarizer-stop-btn:active {
   background: var(--background-modifier-error-hover, #c03a3a);
   color: var(--text-on-accent, #fff);
+  filter: none;
+  transition: none;
+  box-shadow: none;
 }
 
 .yt-summarizer-modal button.yt-summarizer-stop-btn {
