@@ -2304,7 +2304,7 @@ export default class YTSummarizerPlugin extends Plugin {
     if (truncated) notifyCleanupTruncated(logCallback);
 
     return {
-      sections: { cleanup: parts.join("\n\n") },
+      sections: { cleanup: joinCleanupParts(parts) },
       usage: {
         input: inputTokens,
         output: outputTokens,
@@ -2469,7 +2469,7 @@ export default class YTSummarizerPlugin extends Plugin {
     if (truncated) notifyCleanupTruncated(logCallback);
 
     return {
-      sections: { cleanup: parts.join("\n\n") },
+      sections: { cleanup: joinCleanupParts(parts) },
       usage: {
         input: inputTokens,
         output: outputTokens,
@@ -3010,7 +3010,9 @@ export default class YTSummarizerPlugin extends Plugin {
   async saveNote(args: { title: string; url: string; category: string; folderName: string; channelName: string; publishDate: string; sections: SummarySections; titleInput: string; model: string }): Promise<string> {
     const { title, url, category, folderName, channelName, publishDate, sections, titleInput, model } = args;
     const today = localDateString();
-    const date = publishDate || "動画公開日不明";
+    // ノートのdate欄は公開日が取れないとき空欄にする（「動画公開日不明」は日付ではないため）。受付の一覧には従来どおり文言で残す
+    const date = publishDate && publishDate !== "動画公開日不明" ? publishDate : "";
+    const receptionDate = date || "動画公開日不明";
     const baseFolder = normalizePath(this.settings.outputFolder.replace(/^\/+|\/+$/g, ""));
 
     const sanitizeFileName = (s: string) => s
@@ -3053,7 +3055,7 @@ export default class YTSummarizerPlugin extends Plugin {
     await this.tryAppendReceptionEntry({
       filePath,
       category,
-      date,
+      date: receptionDate,
       source: "YouTube",
     });
     await this.app.workspace.getLeaf("tab").openFile(file);
@@ -3450,7 +3452,9 @@ export default class YTSummarizerPlugin extends Plugin {
   async saveNoteForPlaylist(args: { title: string; url: string; category: string; folderName: string; channelName: string; publishDate: string; sections: SummarySections; model: string }): Promise<string> {
     const { title, url, category, folderName, channelName, publishDate, sections, model } = args;
     const today = localDateString();
-    const date = publishDate || "動画公開日不明";
+    // ノートのdate欄は公開日が取れないとき空欄にする（「動画公開日不明」は日付ではないため）。受付の一覧には従来どおり文言で残す
+    const date = publishDate && publishDate !== "動画公開日不明" ? publishDate : "";
+    const receptionDate = date || "動画公開日不明";
     const baseFolder = normalizePath(this.settings.outputFolder.replace(/^\/+|\/+$/g, ""));
 
     const sanitizeFileName = (s: string) => s
@@ -3503,7 +3507,7 @@ export default class YTSummarizerPlugin extends Plugin {
     await this.tryAppendReceptionEntry({
       filePath,
       category,
-      date,
+      date: receptionDate,
       source: "YouTube",
     });
     return filePath;
@@ -3622,6 +3626,39 @@ function chunkLongText(text: string, maxChars: number): string[] {
   }
   if (current) chunks.push(current);
   return chunks.map((c) => c.trim()).filter((c) => c.length > 0);
+}
+
+/**
+ * 分割清書の各回の末尾に出た「## 質疑応答」を1つにまとめ、ノートの最後にだけ置く。
+ * 各回がそれぞれ「## 質疑応答」を出すと、本文の途中に同じ見出しが何度も出るため。
+ */
+function joinCleanupParts(parts: string[]): string {
+  if (parts.length <= 1) return parts.join("\n\n");
+  const qaBodies: string[] = [];
+  const bodies = parts.map((part) => {
+    const lines = part.split(/\r?\n/);
+    const kept: string[] = [];
+    let inQa = false;
+    let qa: string[] = [];
+    for (const line of lines) {
+      if (/^##\s*質疑応答\s*$/.test(line.trim())) {
+        if (inQa && qa.join("").trim()) qaBodies.push(qa.join("\n").trim());
+        inQa = true;
+        qa = [];
+        continue;
+      }
+      if (inQa && /^##\s/.test(line.trim())) {
+        if (qa.join("").trim()) qaBodies.push(qa.join("\n").trim());
+        inQa = false;
+        qa = [];
+      }
+      (inQa ? qa : kept).push(line);
+    }
+    if (inQa && qa.join("").trim()) qaBodies.push(qa.join("\n").trim());
+    return kept.join("\n").trim();
+  }).filter((body) => body.length > 0);
+  if (qaBodies.length === 0) return bodies.join("\n\n");
+  return `${bodies.join("\n\n")}\n\n## 質疑応答\n${qaBodies.join("\n")}`;
 }
 
 /** 出力トークン上限で応答が切れたときの共通通知（従来は無警告で途中までのノートが保存されていた） */
