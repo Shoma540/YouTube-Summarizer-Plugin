@@ -781,18 +781,39 @@ function stripMarkdownForSummary(markdown: string): string {
 }
 
 function deriveOneLineSummary(title: string, cleanup: string): string {
-  const candidates = cleanup
+  const candidates = stripDescriptionSection(cleanup)
     .split(/\r?\n+/)
     // 見出し・コードブロック・表の行は1行要約にしない
     .filter((line) => !/^\s*(#{1,6}\s|```|\|)/.test(line))
     .map((line) => stripMarkdownForSummary(line.replace(/^[-*]\s+/, "")))
     .filter((line) => line.length >= 12 && !/^概要欄$|^清書$/.test(line));
-  const summary = candidates[0] || title;
+  // 1行要約は最初の1文だけにする（段落の先頭行が3文あると120字で途中切れになっていた）
+  const summary = candidates[0] ? firstSentence(candidates[0]) : title;
   return summary.length > 120 ? `${summary.substring(0, 117)}...` : summary;
+}
+
+/** 「## 概要欄」の節（次の ## 見出しまで）を外す。概要欄は動画の説明文で、注意書きや宣伝が多く要点にならないため */
+function stripDescriptionSection(cleanup: string): string {
+  const kept: string[] = [];
+  let inDescription = false;
+  for (const line of cleanup.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (/^##\s/.test(trimmed)) inDescription = /^##\s*概要欄\s*$/.test(trimmed);
+    if (!inDescription) kept.push(line);
+  }
+  return kept.join("\n");
+}
+
+/** 最初の1文（「。」「！」「？」まで）だけを返す */
+function firstSentence(text: string): string {
+  const m = text.match(/^.*?[。！？!?](?=\s|$|[^」』）)])/);
+  return (m ? m[0] : text).trim();
 }
 
 function deriveKeyPoints(cleanup: string): string[] {
   // 見出しは要点にしない（見出しだけの要点になるため）。数字の入った箇条書きを優先する。
+  // 「## 概要欄」の節は候補から外す。
+  cleanup = stripDescriptionSection(cleanup);
   const lines = cleanup.split(/\r?\n/).map((line) => line.trim());
   const bulletPoints = lines
     .filter((line) => /^[-*]\s+/.test(line))
@@ -800,15 +821,25 @@ function deriveKeyPoints(cleanup: string): string[] {
     .filter((line) => line.length >= 8);
   const numberedBullets = bulletPoints.filter((line) => /[0-9０-９]/.test(line));
   const otherBullets = bulletPoints.filter((line) => !/[0-9０-９]/.test(line));
-  const paragraphPoints = cleanup
-    .split(/\r?\n\s*\r?\n/)
-    .map((block) => block
-      .split(/\r?\n/)
-      .filter((line) => !/^\s*#{1,6}\s+/.test(line) && !/^\s*[-*]\s+/.test(line))
-      .join("\n"))
-    .map(stripMarkdownForSummary)
-    .filter((line) => line.length >= 20);
-  const points = Array.from(new Set([...numberedBullets, ...otherBullets, ...paragraphPoints]));
+  // 段落は空行と見出しで区切り、各段落の最初の1文を使う（見出しの直後に空行が無いと複数の節が1つにつながっていた）
+  const paragraphPoints: string[] = [];
+  let block: string[] = [];
+  const flush = () => {
+    const text = stripMarkdownForSummary(block.join("\n"));
+    if (text) paragraphPoints.push(firstSentence(text));
+    block = [];
+  };
+  let inCode = false;
+  for (const line of lines) {
+    if (/^```/.test(line)) { flush(); inCode = !inCode; continue; }
+    if (inCode) continue;
+    if (!line || /^#{1,6}\s/.test(line)) { flush(); continue; }
+    if (/^[-*]\s+/.test(line) || /^\|/.test(line)) continue;
+    block.push(line);
+  }
+  flush();
+  const longParagraphs = paragraphPoints.filter((line) => line.length >= 20);
+  const points = Array.from(new Set([...numberedBullets, ...otherBullets, ...longParagraphs]));
   return points.slice(0, 5).map((point) => point.length > 100 ? `${point.substring(0, 97)}...` : point);
 }
 
@@ -5172,7 +5203,8 @@ class InputModal extends Modal {
     if (this.stopBtnEl) {
       this.stopBtnEl.disabled = false;
       this.stopBtnEl.textContent = "■ 停止";
-      this.stopBtnEl.style.display = "block";
+      // "block" にすると styles.css の flex（上下中央そろえ）が消えるため flex で出す
+      this.stopBtnEl.style.display = "flex";
     }
     return controller;
   }

@@ -365,20 +365,28 @@
   margin: 4px 0;
 }
 
-.yt-summarizer-stop-btn {
+/* 停止ボタン: Obsidian標準の button:not(.clickable-icon) より強い指定にして、最初から赤で出す */
+.yt-summarizer-modal button.yt-summarizer-stop-btn,
+.yt-summarizer-modal button.yt-summarizer-stop-btn:hover,
+.yt-summarizer-modal button.yt-summarizer-stop-btn:focus,
+.yt-summarizer-modal button.yt-summarizer-stop-btn:active {
   background: var(--background-modifier-error-hover, #c03a3a);
   color: var(--text-on-accent, #fff);
+}
+
+.yt-summarizer-modal button.yt-summarizer-stop-btn {
   font-weight: 600;
+  /* 文字を上下左右とも中央に置く（Obsidianの固定の高さと上下paddingで文字が下にずれるのを防ぐ） */
   display: flex;
   align-items: center;
   justify-content: center;
+  height: auto;
+  min-height: 40px;
+  padding: 0 10px;
+  line-height: 1.2;
 }
 
-.yt-summarizer-stop-btn:hover:not(:disabled) {
-  background: var(--background-modifier-error-hover, #c03a3a);
-}
-
-.yt-summarizer-stop-btn:disabled {
+.yt-summarizer-modal button.yt-summarizer-stop-btn:disabled {
   opacity: 0.6;
   cursor: default;
 }
