@@ -790,23 +790,23 @@ function deriveOneLineSummary(title: string, cleanup: string): string {
 }
 
 function deriveKeyPoints(cleanup: string): string[] {
-  const headingPoints = cleanup
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => /^#{2,4}\s+/.test(line))
-    .map((line) => stripMarkdownForSummary(line.replace(/^#{2,4}\s+/, "")))
-    .filter((line) => line.length > 0 && !["清書", "概要欄", "プロンプト例"].includes(line));
-  const bulletPoints = cleanup
-    .split(/\r?\n/)
-    .map((line) => line.trim())
+  // 見出しは要点にしない（見出しだけの要点になるため）。数字の入った箇条書きを優先する。
+  const lines = cleanup.split(/\r?\n/).map((line) => line.trim());
+  const bulletPoints = lines
     .filter((line) => /^[-*]\s+/.test(line))
     .map((line) => stripMarkdownForSummary(line.replace(/^[-*]\s+/, "")))
     .filter((line) => line.length >= 8);
+  const numberedBullets = bulletPoints.filter((line) => /[0-9０-９]/.test(line));
+  const otherBullets = bulletPoints.filter((line) => !/[0-9０-９]/.test(line));
   const paragraphPoints = cleanup
-    .split(/\r?\n\r?\n/)
+    .split(/\r?\n\s*\r?\n/)
+    .map((block) => block
+      .split(/\r?\n/)
+      .filter((line) => !/^\s*#{1,6}\s+/.test(line) && !/^\s*[-*]\s+/.test(line))
+      .join("\n"))
     .map(stripMarkdownForSummary)
     .filter((line) => line.length >= 20);
-  const points = Array.from(new Set([...headingPoints, ...bulletPoints, ...paragraphPoints]));
+  const points = Array.from(new Set([...numberedBullets, ...otherBullets, ...paragraphPoints]));
   return points.slice(0, 5).map((point) => point.length > 100 ? `${point.substring(0, 97)}...` : point);
 }
 
@@ -934,8 +934,8 @@ ${deriveOneLineSummary(args.title, args.cleanup)}
 ## 要点
 ${wikiList(keyPoints)}
 
-## YouTube清書から活かせること
-${wikiList(buildUseSection(category))}
+## ${args.sourceType === "youtube" ? "YouTube清書から活かせること" : "この内容から活かせること"}
+${args.sourceType === "youtube" ? wikiList(buildUseSection(category)) : "- "}
 
 ## 自分のメモ
 - 
@@ -3566,6 +3566,8 @@ const CLEANUP_STYLE_RULES = `【残し方】
 - 内容のまとまりごとに「## 見出し」を、その中の区分に「### 小見出し」を付けること。
 - 並列できる情報は「- 」の箇条書きにまとめること。`;
 
+const CLEANUP_QA_WRITTEN = `- 質疑応答は消さず、末尾に「## 質疑応答」として短く残すこと。`;
+
 const CLEANUP_LENGTH_SPOKEN = `【分量】元の文字起こしの半分以下にすること。元の分量に近い状態は「整形しただけ」であり清書ではない。逐語に近くなっている場合は削除対象が残っているということなので、削り直してから出力すること。`;
 
 const CLEANUP_LENGTH_WRITTEN = `【分量】元の分量より必ず短くすること（目安7割以下）。原文をそのまま書き写した状態にはしないこと。`;
@@ -3744,6 +3746,7 @@ function buildArticlePrompt(args: {
 ${CLEANUP_REMOVAL_WRITTEN}
 
 ${CLEANUP_STYLE_RULES}
+${CLEANUP_QA_WRITTEN}
 
 ${CLEANUP_LENGTH_WRITTEN}
 
@@ -3786,6 +3789,7 @@ function buildTextPrompt(args: {
 ${CLEANUP_REMOVAL_WRITTEN}
 
 ${CLEANUP_STYLE_RULES}
+${CLEANUP_QA_WRITTEN}
 
 ${CLEANUP_LENGTH_WRITTEN}
 
@@ -3953,6 +3957,7 @@ function buildPdfPrompt(): string {
 ${CLEANUP_REMOVAL_WRITTEN}
 
 ${CLEANUP_STYLE_RULES}
+${CLEANUP_QA_WRITTEN}
 
 ${CLEANUP_LENGTH_WRITTEN}
 
