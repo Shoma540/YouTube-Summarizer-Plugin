@@ -134,7 +134,7 @@ function cancellableRequest(
   const https = nodeRequire<typeof import("https")>("https");
   return new Promise((resolve, reject) => {
     let settled = false;
-    let unregister = () => undefined;
+    let unregister: () => void = () => undefined;
     const finish = (error?: Error, response?: CancellableResponse) => {
       if (settled) return;
       settled = true;
@@ -1450,8 +1450,9 @@ function parseCategoryChoice(rawText: string, categories: string[]): string | nu
 }
 
 export default class YTSummarizerPlugin extends Plugin {
-  settings: YTSummarizerSettings;
-  receptionQueue: Promise<void>;
+  // onload() で必ず設定する
+  settings!: YTSummarizerSettings;
+  receptionQueue!: Promise<void>;
   /** 実行中の清書ジョブ。モーダルの停止ボタンは自分の分だけ、コマンドは全部止める。 */
   private activeRuns = new Set<RunController>();
 
@@ -5114,6 +5115,8 @@ class InputModal extends Modal {
           }
           this.pdfs.push({ base64, name: file.name, kind: "pdf", mediaType: ALLOWED_PDF_TYPE });
         } else {
+          // PDFでなければ上の判定で画像形式が決まっている（型のための確認）
+          if (!imageMediaType) continue;
           if (file.size > MAX_IMAGE_BYTES) {
             new Notice(`❌ ${file.name} は${formatBytesAsMb(file.size)}MBです。画像は${formatBytesAsMb(MAX_IMAGE_BYTES)}MB以下にしてください。`, 8000);
             continue;

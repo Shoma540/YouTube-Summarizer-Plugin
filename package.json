@@ -4,12 +4,14 @@
   "description": "YouTube video summarizer using Claude AI",
   "main": "main.js",
   "scripts": {
-    "build": "esbuild src/main.ts --bundle --external:obsidian --external:electron --external:child_process --external:util --external:https --format=cjs --target=es2018 --outfile=main.js"
+    "build": "esbuild src/main.ts --bundle --external:obsidian --external:electron --external:child_process --external:util --external:https --format=cjs --target=es2018 --outfile=main.js",
+    "typecheck": "tsc --noEmit -p ."
   },
   "license": "ISC",
   "devDependencies": {
     "builtin-modules": "^5.5.0",
     "esbuild": "^0.28.2",
-    "obsidian": "^1.14.4"
+    "obsidian": "^1.14.4",
+    "typescript": "^7.0.2"
   }
 }
