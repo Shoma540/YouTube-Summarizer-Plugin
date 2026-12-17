@@ -981,28 +981,6 @@ ${args.cleanup.trim()}
 `;
 }
 
-function styleIconActionButton(btn: HTMLButtonElement, variant: "add" | "delete" | "edit") {
-  btn.style.minWidth = "32px";
-  btn.style.height = "32px";
-  btn.style.padding = "0 10px";
-  btn.style.borderRadius = "6px";
-  btn.style.fontWeight = "700";
-  btn.style.lineHeight = "1";
-  if (variant === "add") {
-    btn.style.background = "var(--color-green, #2f9e44)";
-    btn.style.color = "var(--text-on-accent, #ffffff)";
-    btn.style.border = "1px solid var(--color-green, #2f9e44)";
-  } else if (variant === "delete") {
-    btn.style.background = "var(--background-modifier-error, #c92a2a)";
-    btn.style.color = "var(--text-on-accent, #ffffff)";
-    btn.style.border = "1px solid var(--background-modifier-error, #c92a2a)";
-  } else {
-    btn.style.background = "";
-    btn.style.color = "";
-    btn.style.border = "";
-  }
-}
-
 interface AttachedPdf {
   base64: string;
   name: string;
@@ -4285,7 +4263,6 @@ class InputModal extends Modal {
     const copyLogBtn = contentEl.createEl("button", { text: "ログをコピー", cls: "yt-summarizer-btn" });
     copyLogBtn.style.display = "none";
     copyLogBtn.style.margin = "0 0 6px auto";
-    copyLogBtn.style.width = "auto";
     copyLogBtn.addEventListener("click", async () => {
       const text = this.logAreaEl?.innerText.trim() || "";
       if (!text) {
@@ -4327,14 +4304,14 @@ class InputModal extends Modal {
 
     const submitBtn = contentEl.createEl("button", {
       text: "清書開始 ▶",
-      cls: "yt-summarizer-btn mod-cta yt-summarizer-submit-btn",
+      cls: "yt-summarizer-btn is-primary is-wide",
     });
     this.submitBtnEl = submitBtn;
 
     // 処理中は「清書開始」と同じ位置に出す
     const stopBtn = contentEl.createEl("button", {
       text: "■ 停止",
-      cls: "yt-summarizer-btn yt-summarizer-stop-btn",
+      cls: "yt-summarizer-btn is-danger is-wide",
     });
     stopBtn.style.display = "none";
     this.stopBtnEl = stopBtn;
@@ -4510,7 +4487,7 @@ class InputModal extends Modal {
     for (const item of modes) {
       const btn = wrap.createEl("button", {
         text: item.label,
-        cls: "yt-summarizer-mode-tab",
+        cls: "yt-summarizer-btn yt-summarizer-mode-tab",
       });
       this.modeButtonEls[item.mode] = btn;
       btn.addEventListener("click", (e) => {
@@ -4814,18 +4791,16 @@ class InputModal extends Modal {
       hideInlineEdit();
     });
 
-    const addBtn = row.createEl("button", { text: "＋", cls: "yt-summarizer-edit-btn" });
+    const addBtn = row.createEl("button", { text: "＋", cls: "yt-summarizer-btn is-success" });
     addBtn.setAttr("aria-label", "フォルダ名を追加");
-    styleIconActionButton(addBtn, "add");
     addBtn.style.flexShrink = "0";
     addBtn.addEventListener("click", (e) => {
       e.preventDefault();
       this.promptAddFolderName();
     });
 
-    const inlineEditBtn = row.createEl("button", { text: "✎", cls: "yt-summarizer-edit-btn" });
+    const inlineEditBtn = row.createEl("button", { text: "✎", cls: "yt-summarizer-btn" });
     this.folderNameInlineEditBtnEl = inlineEditBtn;
-    styleIconActionButton(inlineEditBtn, "edit");
     inlineEditBtn.style.flexShrink = "0";
     this.refreshFolderNameEditButton();
     inlineEditBtn.addEventListener("click", (e) => {
@@ -4942,8 +4917,8 @@ class InputModal extends Modal {
       cls: "yt-summarizer-input",
     });
     addInput.style.flex = "1";
-    const saveBtn = inputWrap.createEl("button", { text: "保存", cls: "yt-summarizer-add-save-btn" });
-    const cancelBtn = inputWrap.createEl("button", { text: "×" });
+    const saveBtn = inputWrap.createEl("button", { text: "保存", cls: "yt-summarizer-btn" });
+    const cancelBtn = inputWrap.createEl("button", { text: "×", cls: "yt-summarizer-btn" });
     cancelBtn.setAttr("aria-label", "キャンセル");
     const save = async () => {
       const name = addInput.value.trim();
@@ -5021,7 +4996,7 @@ class InputModal extends Modal {
       } catch (err) {
         console.warn("[YTSummarizer] fetchVideoMeta failed", err);
         if (this.logAreaEl) this.logAreaEl.style.display = "block";
-        if (this.copyLogBtnEl) this.copyLogBtnEl.style.display = "block";
+        if (this.copyLogBtnEl) this.copyLogBtnEl.style.display = "";
         this.appendLog(`⚠️ 動画情報の自動取得に失敗: ${err instanceof Error ? err.message : String(err)}`);
       }
 
@@ -5044,7 +5019,7 @@ class InputModal extends Modal {
       this.refreshFolderNameButton();
       if (!meta.title && !meta.channelName) {
         if (this.logAreaEl) this.logAreaEl.style.display = "block";
-        if (this.copyLogBtnEl) this.copyLogBtnEl.style.display = "block";
+        if (this.copyLogBtnEl) this.copyLogBtnEl.style.display = "";
         this.appendLog("⚠️ YouTubeからタイトル・チャンネル名を取得できませんでした。ネットワークまたはYouTube側のアクセス制限を確認してください。");
       }
 
@@ -5057,7 +5032,7 @@ class InputModal extends Modal {
         console.warn("[YTSummarizer] fetchArticleMeta failed", err);
         if (!this.closed && token === this.titleFetchToken) {
           if (this.logAreaEl) this.logAreaEl.style.display = "block";
-          if (this.copyLogBtnEl) this.copyLogBtnEl.style.display = "block";
+          if (this.copyLogBtnEl) this.copyLogBtnEl.style.display = "";
           this.appendLog(`⚠️ 記事情報の自動取得に失敗: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
@@ -5195,7 +5170,7 @@ class InputModal extends Modal {
     this.stopRequested = false;
     this.stopConfirmed = false;
     if (this.logAreaEl) this.logAreaEl.style.display = "block";
-    if (this.copyLogBtnEl) this.copyLogBtnEl.style.display = "block";
+    if (this.copyLogBtnEl) this.copyLogBtnEl.style.display = "";
     if (this.submitBtnEl) {
       this.submitBtnEl.disabled = true;
       this.submitBtnEl.style.display = "none";
@@ -5203,8 +5178,8 @@ class InputModal extends Modal {
     if (this.stopBtnEl) {
       this.stopBtnEl.disabled = false;
       this.stopBtnEl.textContent = "■ 停止";
-      // "block" にすると styles.css の flex（上下中央そろえ）が消えるため flex で出す
-      this.stopBtnEl.style.display = "flex";
+      // "" で styles.css の表示（flexで上下中央）に戻す。"block" にすると中央そろえが消える
+      this.stopBtnEl.style.display = "";
     }
     return controller;
   }
@@ -5223,8 +5198,8 @@ class InputModal extends Modal {
     if (this.submitBtnEl) {
       this.submitBtnEl.disabled = false;
       this.submitBtnEl.textContent = "清書開始 ▶";
-      // "block" にすると styles.css の flex（上下中央そろえ）が消えるため flex で戻す
-      this.submitBtnEl.style.display = "flex";
+      // "" で styles.css の表示（flexで上下中央）に戻す。"block" にすると中央そろえが消える
+      this.submitBtnEl.style.display = "";
     }
   }
 
@@ -5416,9 +5391,8 @@ class InputModal extends Modal {
         const candidateWrap = row.createDiv({ cls: "yt-summarizer-custom-dropdown-wrap" });
         candidateWrap.style.flexShrink = "0";
         this.kindleTitleWrapEl = candidateWrap;
-        const candidateBtn = candidateWrap.createEl("button", { text: "▼", cls: "yt-summarizer-edit-btn" });
+        const candidateBtn = candidateWrap.createEl("button", { text: "▼", cls: "yt-summarizer-btn" });
         candidateBtn.setAttr("aria-label", "タイトルの候補から選ぶ");
-        styleIconActionButton(candidateBtn, "edit");
         const candidateList = candidateWrap.createDiv({ cls: "yt-summarizer-custom-dropdown-list" });
         candidateList.style.maxWidth = "min(560px, 90vw)";
         this.kindleTitleListEl = candidateList;
@@ -5537,7 +5511,7 @@ class ResultModal extends Modal {
 
       const copyAllBtn = failedBoxEl.createEl("button", {
         text: `URLをまとめてコピー（${failedResults.length}件）`,
-        cls: "yt-summarizer-result-copy-btn yt-summarizer-result-copy-all-btn",
+        cls: "yt-summarizer-btn is-wide",
       });
       copyAllBtn.addEventListener("click", async () => {
         try {
@@ -5590,7 +5564,7 @@ class ResultModal extends Modal {
       text: `累計: $${this.totalCostUsd.toFixed(4)}（約${totalJpy.toFixed(1)}円）`,
     });
 
-    const closeBtn = contentEl.createEl("button", { text: "閉じる", cls: "yt-summarizer-btn mod-cta" });
+    const closeBtn = contentEl.createEl("button", { text: "閉じる", cls: "yt-summarizer-btn is-primary is-wide" });
     closeBtn.style.marginTop = "12px";
     closeBtn.addEventListener("click", () => this.close());
   }
@@ -5751,7 +5725,7 @@ class YTSummarizerSettingTab extends PluginSettingTab {
         const row = listWrap.createDiv({ cls: "yt-summarizer-cat-list-row" });
         row.createSpan({ text: cat, cls: "yt-summarizer-cat-list-name" });
         const actions = row.createDiv({ cls: "yt-summarizer-cat-list-actions" });
-        const edit = actions.createEl("button", { text: "編集", cls: "yt-summarizer-cat-list-edit" });
+        const edit = actions.createEl("button", { text: "編集", cls: "yt-summarizer-btn" });
         edit.addEventListener("click", () => {
           row.empty();
           const input = row.createEl("input", {
@@ -5760,8 +5734,8 @@ class YTSummarizerSettingTab extends PluginSettingTab {
             cls: "yt-summarizer-input yt-summarizer-cat-list-input",
           });
           const editActions = row.createDiv({ cls: "yt-summarizer-cat-list-actions" });
-          const save = editActions.createEl("button", { text: "保存", cls: "yt-summarizer-cat-list-edit" });
-          const cancel = editActions.createEl("button", { text: "キャンセル", cls: "yt-summarizer-cat-list-del" });
+          const save = editActions.createEl("button", { text: "保存", cls: "yt-summarizer-btn" });
+          const cancel = editActions.createEl("button", { text: "キャンセル", cls: "yt-summarizer-btn" });
           const saveEdit = async () => {
             const nextCat = input.value.trim();
             if (!nextCat) {
@@ -5791,7 +5765,7 @@ class YTSummarizerSettingTab extends PluginSettingTab {
           });
           setTimeout(() => input.focus(), 0);
         });
-        const del = actions.createEl("button", { text: "削除", cls: "yt-summarizer-cat-list-del" });
+        const del = actions.createEl("button", { text: "削除", cls: "yt-summarizer-btn is-danger" });
         del.addEventListener("click", async () => {
           this.plugin.settings.categories = this.plugin.settings.categories.filter((c) => normalizeCategory(c) !== cat);
           await this.plugin.saveSettings();
@@ -5807,7 +5781,7 @@ class YTSummarizerSettingTab extends PluginSettingTab {
       placeholder: "新しいカテゴリ名",
       cls: "yt-summarizer-input",
     });
-    const addBtn = addWrap.createEl("button", { text: "追加", cls: "yt-summarizer-cat-add-btn" });
+    const addBtn = addWrap.createEl("button", { text: "追加", cls: "yt-summarizer-btn" });
     const add = async () => {
       const name = addInput.value.trim();
       if (!name) return;
@@ -5847,7 +5821,7 @@ class YTSummarizerSettingTab extends PluginSettingTab {
         const row = folderListWrap.createDiv({ cls: "yt-summarizer-cat-list-row" });
         row.createSpan({ text: name, cls: "yt-summarizer-cat-list-name" });
         const actions = row.createDiv({ cls: "yt-summarizer-cat-list-actions" });
-        const edit = actions.createEl("button", { text: "編集", cls: "yt-summarizer-cat-list-edit" });
+        const edit = actions.createEl("button", { text: "編集", cls: "yt-summarizer-btn" });
         edit.addEventListener("click", () => {
           row.empty();
           const input = row.createEl("input", {
@@ -5856,8 +5830,8 @@ class YTSummarizerSettingTab extends PluginSettingTab {
             cls: "yt-summarizer-input yt-summarizer-cat-list-input",
           });
           const editActions = row.createDiv({ cls: "yt-summarizer-cat-list-actions" });
-          const save = editActions.createEl("button", { text: "保存", cls: "yt-summarizer-cat-list-edit" });
-          const cancel = editActions.createEl("button", { text: "キャンセル", cls: "yt-summarizer-cat-list-del" });
+          const save = editActions.createEl("button", { text: "保存", cls: "yt-summarizer-btn" });
+          const cancel = editActions.createEl("button", { text: "キャンセル", cls: "yt-summarizer-btn" });
           const saveEdit = async () => {
             const nextName = normalizeFolderNameCandidate(input.value);
             if (!nextName) {
@@ -5887,7 +5861,7 @@ class YTSummarizerSettingTab extends PluginSettingTab {
           });
           setTimeout(() => input.focus(), 0);
         });
-        const del = actions.createEl("button", { text: "削除", cls: "yt-summarizer-cat-list-del" });
+        const del = actions.createEl("button", { text: "削除", cls: "yt-summarizer-btn is-danger" });
         del.addEventListener("click", async () => {
           this.plugin.settings.folderNames = this.plugin.settings.folderNames.filter((n) => normalizeFolderNameCandidate(n) !== name);
           await this.plugin.saveSettings();
@@ -5903,7 +5877,7 @@ class YTSummarizerSettingTab extends PluginSettingTab {
       placeholder: "新しいフォルダ名",
       cls: "yt-summarizer-input",
     });
-    const folderAddBtn = folderAddWrap.createEl("button", { text: "追加", cls: "yt-summarizer-cat-add-btn" });
+    const folderAddBtn = folderAddWrap.createEl("button", { text: "追加", cls: "yt-summarizer-btn" });
     const addFolderName = async () => {
       const name = normalizeFolderNameCandidate(folderAddInput.value);
       if (!name) return;

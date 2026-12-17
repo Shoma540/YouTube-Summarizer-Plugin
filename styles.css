@@ -8,7 +8,6 @@
 .yt-summarizer-input-label { font-weight: 600; font-size: 0.9em; margin-bottom: 4px; color: var(--text-normal); }
 .yt-summarizer-input { width: 100%; padding: 8px 10px; font-size: 13px; border-radius: 6px; border: 1px solid var(--background-modifier-border); background: var(--background-primary); color: var(--text-normal); margin-bottom: 12px; box-sizing: border-box; }
 .yt-summarizer-input:focus { outline: none; border-color: var(--interactive-accent); }
-.yt-summarizer-btn { width: 100%; padding: 10px; font-size: 14px; border-radius: 6px; cursor: pointer; border: none; }
 
 .yt-summarizer-modal button,
 .yt-summarizer-modal button:hover,
@@ -67,28 +66,6 @@
   margin: 0;
 }
 
-.yt-summarizer-mode-tab {
-  min-height: 34px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.yt-summarizer-mode-tab:hover {
-  color: var(--text-normal);
-  background: var(--background-modifier-hover);
-}
-
-.yt-summarizer-mode-tab.is-active {
-  background: var(--background-primary);
-  border-color: var(--interactive-accent);
-  color: var(--text-normal);
-}
-
 .yt-summarizer-section-divider {
   border: none;
   border-top: 1px solid var(--background-modifier-border);
@@ -101,37 +78,16 @@
 .yt-summarizer-cat-radio { display: inline-flex; align-items: center; cursor: pointer; font-size: 0.9em; }
 .yt-summarizer-cat-radio input[type="radio"] { margin-right: 4px; }
 
-/* ＋カテゴリ／＋チャンネル追加ボタン（Obsidianデフォルト） */
-.yt-summarizer-add-btn {
-  background: var(--interactive-normal);
-  color: var(--text-normal);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: 6px;
-  padding: 6px 14px;
-  cursor: pointer;
-  font-size: 13px;
-  margin-top: 6px;
-}
-.yt-summarizer-add-btn:hover {
-  background: var(--interactive-hover);
-}
-
 .yt-summarizer-add-input-wrap { display: flex; gap: 6px; margin-top: 8px; }
 .yt-summarizer-add-input-wrap .yt-summarizer-input { margin-bottom: 0; }
-.yt-summarizer-add-save-btn { padding: 0 14px; font-size: 0.9em; border-radius: 6px; border: 1px solid var(--background-modifier-border); background: var(--interactive-normal); cursor: pointer; }
 
 .yt-summarizer-cat-list { margin: 8px 0; }
 .yt-summarizer-cat-list-row { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; border-bottom: 1px solid var(--background-modifier-border); }
 .yt-summarizer-cat-list-name { font-size: 0.95em; }
 .yt-summarizer-cat-list-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .yt-summarizer-cat-list-input { margin-bottom: 0; flex: 1; min-width: 0; }
-.yt-summarizer-cat-list-edit { background: transparent; color: var(--text-normal); border: 1px solid var(--background-modifier-border); padding: 2px 10px; font-size: 0.8em; border-radius: 4px; cursor: pointer; }
-.yt-summarizer-cat-list-edit:hover { border-color: var(--interactive-accent); color: var(--interactive-accent); }
-.yt-summarizer-cat-list-del { background: transparent; color: var(--text-error); border: 1px solid var(--background-modifier-border); padding: 2px 10px; font-size: 0.8em; border-radius: 4px; cursor: pointer; }
-.yt-summarizer-cat-list-del:hover { border-color: var(--text-error); }
 .yt-summarizer-cat-add-wrap { display: flex; gap: 6px; margin-top: 8px; }
 .yt-summarizer-cat-add-wrap .yt-summarizer-input { margin-bottom: 0; }
-.yt-summarizer-cat-add-btn { padding: 0 14px; font-size: 0.9em; border-radius: 6px; border: 1px solid var(--background-modifier-border); background: var(--interactive-normal); cursor: pointer; }
 
 .yt-summarizer-channel-header { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 6px; gap: 8px; }
 .yt-summarizer-channel-status { color: var(--text-muted); font-size: 0.8em; }
@@ -145,25 +101,6 @@
   gap: 6px;
 }
 .yt-summarizer-channel-first-row { gap: 12px; }
-
-/* ×削除ボタン（Obsidianデフォルト） */
-.yt-summarizer-radio-del,
-.yt-summarizer-delete-btn {
-  color: var(--text-muted);
-  background: none;
-  border: none;
-  cursor: pointer;
-  font-size: 14px;
-  padding: 0 4px;
-  margin-left: 6px;
-  border-radius: 3px;
-  line-height: 1;
-}
-.yt-summarizer-radio-del:hover,
-.yt-summarizer-delete-btn:hover {
-  background: var(--background-modifier-hover);
-  color: var(--text-normal);
-}
 
 /* 自動提案チャンネル ラジオ（破線ボーダーで通常チャンネルと区別） */
 .yt-summarizer-suggestion-radio {
@@ -320,32 +257,12 @@
   overflow-x: auto;
 }
 
-.yt-summarizer-result-copy-all-btn {
-  width: 100%;
-  padding: 7px 12px;
-}
-
 .yt-summarizer-result-reason-list {
   margin-bottom: 10px;
 }
 
 .yt-summarizer-result-reason-list .yt-summarizer-result-reason + .yt-summarizer-result-reason {
   margin-top: 4px;
-}
-
-.yt-summarizer-result-copy-btn {
-  flex: 0 0 auto;
-  padding: 0 12px;
-  border: 1px solid var(--interactive-accent);
-  border-radius: 6px;
-  background: var(--interactive-normal);
-  color: var(--text-normal);
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.yt-summarizer-result-copy-btn:hover {
-  background: var(--interactive-hover);
 }
 
 .yt-summarizer-result-reason {
@@ -365,40 +282,85 @@
   margin: 4px 0;
 }
 
-/* 停止ボタン: Obsidian標準の button:not(.clickable-icon) より強い指定にして、最初から赤で出す。
-   ホバー・フォーカス・押下時も見た目を変えない（ホバー時の処理なし） */
-.yt-summarizer-modal button.yt-summarizer-stop-btn,
-.yt-summarizer-modal button.yt-summarizer-stop-btn:hover,
-.yt-summarizer-modal button.yt-summarizer-stop-btn:focus,
-.yt-summarizer-modal button.yt-summarizer-stop-btn:active {
-  background: var(--background-modifier-error-hover, #c03a3a);
-  color: var(--text-on-accent, #fff);
-  filter: none;
-  transition: none;
-  box-shadow: none;
-}
-
-.yt-summarizer-modal button.yt-summarizer-stop-btn {
-  font-weight: 600;
-}
-
-/* 清書開始ボタン・停止ボタン: 文字を上下左右とも中央に置く（Obsidianの固定の高さと上下paddingで文字が下にずれるのを防ぐ）。
-   2つは同じ位置で入れ替わるので、同じ高さ・同じそろえ方にする */
-.yt-summarizer-modal button.yt-summarizer-submit-btn,
-.yt-summarizer-modal button.yt-summarizer-stop-btn {
+/* ===== ボタン共通（形・大きさ・中央そろえ・角丸はここだけで決める） =====
+   ボタンごとに変えるのは文字と色だけ。色は is-primary（青）/ is-danger（赤）/ is-success（緑）、付けなければグレー。
+   is-wide は横幅いっぱい（清書開始・停止・閉じる・URLをまとめてコピー）。
+   Obsidian標準の button:not(.clickable-icon) と :hover に負けないよう、状態ごとに同じ強さで指定する。
+   ホバー・フォーカス・押下で見た目は変えない。
+   表示を切り替えるときは style.display を "" に戻す（"block" にすると flex の中央そろえが消える） */
+button.yt-summarizer-btn,
+button.yt-summarizer-btn:hover,
+button.yt-summarizer-btn:focus,
+button.yt-summarizer-btn:active {
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
+  width: fit-content;
   height: auto;
   min-height: 40px;
-  padding: 0 10px;
+  min-width: 40px;
+  padding: 0 14px;
+  margin: 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  background: var(--interactive-normal);
+  color: var(--text-normal);
+  font-size: 14px;
+  font-weight: 600;
   line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: none;
+  filter: none;
+  transition: none;
 }
 
-.yt-summarizer-modal button.yt-summarizer-stop-btn:disabled {
+button.yt-summarizer-btn.is-wide { width: 100%; }
+
+button.yt-summarizer-btn.is-primary,
+button.yt-summarizer-btn.is-primary:hover,
+button.yt-summarizer-btn.is-primary:focus,
+button.yt-summarizer-btn.is-primary:active {
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  color: var(--text-on-accent, #fff);
+}
+
+button.yt-summarizer-btn.is-danger,
+button.yt-summarizer-btn.is-danger:hover,
+button.yt-summarizer-btn.is-danger:focus,
+button.yt-summarizer-btn.is-danger:active {
+  background: var(--background-modifier-error-hover, #c03a3a);
+  border-color: var(--background-modifier-error-hover, #c03a3a);
+  color: var(--text-on-accent, #fff);
+}
+
+button.yt-summarizer-btn.is-success,
+button.yt-summarizer-btn.is-success:hover,
+button.yt-summarizer-btn.is-success:focus,
+button.yt-summarizer-btn.is-success:active {
+  background: var(--color-green, #2f9e44);
+  border-color: var(--color-green, #2f9e44);
+  color: var(--text-on-accent, #fff);
+}
+
+/* 入力方法の切替: 選んでいるものだけ枠を青に（色だけ変える） */
+button.yt-summarizer-btn.is-active,
+button.yt-summarizer-btn.is-active:hover,
+button.yt-summarizer-btn.is-active:focus,
+button.yt-summarizer-btn.is-active:active {
+  border-color: var(--interactive-accent);
+  color: var(--interactive-accent);
+}
+
+button.yt-summarizer-btn:disabled {
   opacity: 0.6;
   cursor: default;
 }
+
+/* グリッドに並ぶ入力方法の切替は横幅をマスいっぱいに */
+.yt-summarizer-mode-tabs button.yt-summarizer-btn { width: 100%; }
 
 /* 処理ログ: テーマ追従の色。エラー・警告行と時刻 */
 .yt-summarizer-log-line.is-error {
