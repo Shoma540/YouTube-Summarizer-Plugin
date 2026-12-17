@@ -320,11 +320,15 @@ aliases:
 - 
 
 ## 関連リンク
-- [[MOC-Youtube清書]] ほかカテゴリ別MOC
+- {YouTubeのみ: [[MOC-Youtube清書]] と、カテゴリ別の [[MOC-Youtube清書_…]]（getTopicMoc()）。YouTube以外は空欄「- 」}
 
 ## 清書
+### {清書本文の見出し。AIが出した ## は ###、### は #### に1段下げて入れる（demoteCleanupHeadings()）}
 ...
 ```
+
+- 関連リンクのMOCは `Youtube清書` フォルダのYouTube動画だけをまとめたものなので、テキスト・記事・ファイルには入れない。カテゴリの入口は「関連テーマ」の `03 Theme/{カテゴリ}` が受け持ち、比較MOC（`MOC-比較_…`）もTheme側から辿る。比較MOCはカテゴリ名だけで固定に入れると内容と関係ないものが付くため、ノートには自動で入れない
+- 清書本文の見出しはノートの `## 清書` より1段下にする。`#` は `###`、`######` はそのまま、コードブロックの中は変えない。1行要約・要点・概要欄の除外は下げる前の本文で判定する
 
 ---
 
@@ -547,6 +551,7 @@ stdout: {"title": "...", "siteName": "...", "text": ""}
 
 ## 変更履歴
 
+- 2026-12-17: ノート形式を2点修正（Sho許可済み）。(1) 関連リンク: テキストモードの商店街の報告に `MOC-Youtube清書` `MOC-Youtube清書_副業・SNS・マーケティング` `MOC-比較_副業・SNS収益化比較` が入っていた。MOCは `Youtube清書` のYouTube動画だけの一覧なので、YouTube以外のノートには入れず空欄にした。比較MOCはカテゴリ名の部分一致（例: 投資→新NISA・S&P500比較）で全ノートに固定で入り、内容と関係ないものが付くため `getCompareMoc()` ごと削除した（`03 Theme/{カテゴリ}` から辿れる）。あわせてYouTubeの「活かせること」の「比較MOC」を「MOC」にした。(2) 見出しの段: 清書本文の `## 概要` などがノートの `## 清書` と同じ段になっていたため、`demoteCleanupHeadings()` で1段下げた（YouTube・記事・テキスト・ファイル共通。Kindleは別形式のため対象外）。すでに保存済みのノートは変えていない
 - 2026-12-17: ボタンの見た目を共通クラス `.yt-summarizer-btn` 1つにまとめた。形・大きさ・上下左右の中央ぞろえ（`display:flex`、高さ`auto`・最小40px）・角丸・太字はこのクラスだけで決め、ボタンごとに変えるのは文字と色（`is-primary` 青 / `is-danger` 赤 / `is-success` 緑 / なしはグレー、横幅いっぱいは `is-wide`）だけ。ホバー・フォーカス・押下で見た目は変えない。対象は清書開始・停止・入力方法の切替（選択中は `is-active` で枠が青）・＋・✎・▼・ログをコピー・追加欄の保存/×・閉じる・URLをまとめてコピー・設定画面の追加/編集/保存/キャンセル/削除。保存先/Kindleの本のドロップダウン、添付画像の×、設定画面のリセットは対象外。`styleIconActionButton()` と旧クラス（`.yt-summarizer-stop-btn` / `-submit-btn` / `-edit-btn` / `-cat-list-edit` / `-cat-list-del` / `-cat-add-btn` / `-add-save-btn` / `-result-copy-btn` など）は削除。ボタンを表示し直すときは `style.display = ""` に戻す（`"block"` にすると flex の中央そろえが消える）
 - 2026-12-16: YouTubeのテスト結果から修正。(1) 要点が「## 概要欄」の注意書き（投資判断はご自身の責任で 等）になっていたため、`stripDescriptionSection()` で概要欄の節を要点・1行要約の候補から外した。段落は空行と見出しで区切り、各段落の最初の1文を使う（コードブロックの中は使わない）。(2) 1行要約に3文入り120字で途中切れしていたため、`firstSentence()` で最初の1文だけにした。(3) 停止ボタンが最初は赤くなかった（Obsidian標準の `button:not(.clickable-icon)` の指定に負け、hover時だけ赤くなっていた）ため、`styles.css` で `.yt-summarizer-modal button.yt-summarizer-stop-btn` と強く指定し、ホバー・フォーカス・押下時も色や効果が変わらないようにした（ホバー時の処理なし）。(4) 停止ボタンの文字が上下中央でなかった（表示時に `display: block` で flex が消え、Obsidianの固定の高さと上下paddingで文字がずれていた）ため、`display: flex` で出し、高さを `auto`（最小40px）にした
 - 2026-12-16: TypeScript（`typescript` のみ、devDependencies）と `tsconfig.json` を追加し、`npm run typecheck`（`tsc --noEmit -p .`）で型チェックできるようにした。動きを変えない型の直しを3か所（`cancellableRequest()` の `unregister` の型、`settings`/`receptionQueue` の `!`、画像の `mediaType` の確認）。続けて `@types/node`（devDependencies）を入れ、`tsconfig.json` の `types` に `node` を指定して、型エラーは0件になった

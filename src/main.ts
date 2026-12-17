@@ -855,28 +855,28 @@ function buildUseSection(category: string): string[] {
     return [
       "数字・時期・制度・銘柄名は鵜呑みにせず、必要に応じて外部確認する。",
       "主張、根拠、前提条件、行動案を分けて整理する。",
-      "関連リンクから比較MOCや近い動画を確認する。",
+      "関連リンクからMOCや近い動画を確認する。",
     ];
   }
   if (category.includes("AI") || category.includes("開発")) {
     return [
       "ツール名、モデル名、使い方、制約を分けて整理する。",
       "実用プロンプトや手順はコードブロックで残し、後で検証する。",
-      "関連リンクから比較MOCや近い動画を確認する。",
+      "関連リンクからMOCや近い動画を確認する。",
     ];
   }
   if (category.includes("発信")) {
     return [
       "媒体、ターゲット、導線、継続条件を分けて整理する。",
       "再利用できる型はテンプレート化する。",
-      "関連リンクから比較MOCや近い動画を確認する。",
+      "関連リンクからMOCや近い動画を確認する。",
     ];
   }
   if (category.includes("健康") || category.includes("生活")) {
     return [
       "知識で終わらせず、今日実行できる行動と確認指標に落とす。",
       "健康・栄養・運動の断定は必要に応じて外部確認する。",
-      "関連リンクから比較MOCや近い動画を確認する。",
+      "関連リンクからMOCや近い動画を確認する。",
     ];
   }
   return [
@@ -898,20 +898,30 @@ function getTopicMoc(category: string): string {
   return "";
 }
 
-function getCompareMoc(category: string): string {
-  if (category.includes("Obsidian") || category.includes("思考整理") || category.includes("情報収集")) return "[[MOC-比較_Obsidian運用比較]]";
-  if (category.includes("投資")) return "[[MOC-比較_新NISA・S&P500比較]]";
-  if (category.includes("AI") && category.includes("業務")) return "[[MOC-比較_AI自動化・エージェント比較]]";
-  if (category.includes("AI")) return "[[MOC-比較_AIツール比較]]";
-  if (category.includes("発信")) return "[[MOC-比較_副業・SNS収益化比較]]";
-  return "";
-}
-
 function decideFactCheck(category: string, channel: string, title: string): string {
   const hay = `${category} ${channel} ${title}`;
   if (/お笑い|音楽|IPPON|エンタメ/.test(hay)) return "低優先";
   if (/投資|NISA|株|銘柄|決算|金融|FX|為替|S&P|NASDAQ|米国株|経済|企業|社会|政治|法律|税|不動産|AI|生成AI|Gemini|GPT|Claude|OpenAI|Google|Microsoft|Meta|最新|速報|202[0-9]|健康|筋トレ|栄養|医療|病気|Obsidian|開発|プログラミング|情報収集/.test(hay)) return "要外部確認";
   return "未確認";
+}
+
+/**
+ * 清書本文の見出しを1段下げる（## → ###、### → ####）。ノートの「## 清書」の下に入るため。
+ * # は ### にする（## 清書 と同じ段にしない）。###### はそのまま。コードブロックの中は変えない。
+ */
+function demoteCleanupHeadings(cleanup: string): string {
+  let inFence = false;
+  return cleanup.split("\n").map((line) => {
+    if (/^\s*(```|~~~)/.test(line)) {
+      inFence = !inFence;
+      return line;
+    }
+    if (inFence) return line;
+    const m = line.match(/^(#{1,6})(?=[ \t])/);
+    if (!m) return line;
+    const level = Math.min(Math.max(m[1].length + 1, 3), 6);
+    return "#".repeat(level) + line.slice(m[1].length);
+  }).join("\n");
 }
 
 function buildStandardCleanNote(args: {
@@ -939,11 +949,11 @@ function buildStandardCleanNote(args: {
     : "要確認";
   const themeLink = category && category !== UNCLASSIFIED_CATEGORY ? `[[03 Theme/${category}|${category}]]` : "";
   const keyPoints = deriveKeyPoints(args.cleanup);
-  const relatedLinks = [
-    "[[MOC-Youtube清書]]",
-    getTopicMoc(category),
-    getCompareMoc(category),
-  ];
+  // MOC（MOC-Youtube清書・MOC-Youtube清書_*）は Youtube清書 フォルダのYouTube動画だけをまとめたものなので、YouTube以外には入れない。
+  // カテゴリの入口は「関連テーマ」の 03 Theme/{カテゴリ} が受け持つ（比較MOCもそこから辿れる）
+  const relatedLinks = args.sourceType === "youtube"
+    ? ["[[MOC-Youtube清書]]", getTopicMoc(category)]
+    : [];
 
   return `---
 url: ${args.url ? yamlScalar(args.url) : ""}
@@ -977,7 +987,7 @@ ${args.sourceType === "youtube" ? wikiList(buildUseSection(category)) : "- "}
 ${wikiList(relatedLinks)}
 
 ## 清書
-${args.cleanup.trim()}
+${demoteCleanupHeadings(args.cleanup.trim())}
 `;
 }
 
