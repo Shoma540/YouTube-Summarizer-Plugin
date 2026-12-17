@@ -780,26 +780,43 @@ function stripMarkdownForSummary(markdown: string): string {
     .trim();
 }
 
+/** 「講演テーマ：…」「日時：…」のように、短いラベル＋「：」で始まる行。要約・要点の文にはしない */
+function isLabelLine(text: string): boolean {
+  return /^[^。！？!?：:\s]{1,15}[：:]/.test(text.trim());
+}
+
 function deriveOneLineSummary(title: string, cleanup: string): string {
-  const candidates = stripDescriptionSection(cleanup)
+  const candidates = stripSectionsByHeading(cleanup, ["概要欄"])
     .split(/\r?\n+/)
     // 見出し・コードブロック・表の行は1行要約にしない
     .filter((line) => !/^\s*(#{1,6}\s|```|\|)/.test(line))
     .map((line) => stripMarkdownForSummary(line.replace(/^[-*]\s+/, "")))
-    .filter((line) => line.length >= 12 && !/^概要欄$|^清書$/.test(line));
+    .filter((line) => line.length >= 12 && !/^概要欄$|^清書$/.test(line))
+    // 「講演テーマ：…」のようなラベル行は飛ばし、最初の普通の文を使う
+    .filter((line) => !isLabelLine(line));
   // 1行要約は最初の1文だけにする（段落の先頭行が3文あると120字で途中切れになっていた）
   const summary = candidates[0] ? firstSentence(candidates[0]) : title;
   return summary.length > 120 ? `${summary.substring(0, 117)}...` : summary;
 }
 
-/** 「## 概要欄」の節（次の ## 見出しまで）を外す。概要欄は動画の説明文で、注意書きや宣伝が多く要点にならないため */
-function stripDescriptionSection(cleanup: string): string {
+/**
+ * 指定した名前の見出しの節（その見出しから、同じ段かそれより上の次の見出しまで）を外す。
+ * 「概要欄」は動画の説明文で注意書きや宣伝が多く、「質疑応答」は本論ではないため、要点の候補から外すのに使う
+ */
+function stripSectionsByHeading(cleanup: string, names: string[]): string {
   const kept: string[] = [];
-  let inDescription = false;
+  let skipLevel = 0;
+  let inCode = false;
   for (const line of cleanup.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (/^##\s/.test(trimmed)) inDescription = /^##\s*概要欄\s*$/.test(trimmed);
-    if (!inDescription) kept.push(line);
+    if (/^```/.test(trimmed)) inCode = !inCode;
+    const m = inCode ? null : trimmed.match(/^(#{1,6})\s+(.*?)\s*$/);
+    if (m) {
+      const level = m[1].length;
+      if (skipLevel && level <= skipLevel) skipLevel = 0;
+      if (!skipLevel && names.includes(m[2])) skipLevel = level;
+    }
+    if (!skipLevel) kept.push(line);
   }
   return kept.join("\n");
 }
@@ -810,37 +827,54 @@ function firstSentence(text: string): string {
   return (m ? m[0] : text).trim();
 }
 
-function deriveKeyPoints(cleanup: string): string[] {
-  // 見出しは要点にしない（見出しだけの要点になるため）。数字の入った箇条書きを優先する。
-  // 「## 概要欄」の節は候補から外す。
-  cleanup = stripDescriptionSection(cleanup);
-  const lines = cleanup.split(/\r?\n/).map((line) => line.trim());
-  const bulletPoints = lines
-    .filter((line) => /^[-*]\s+/.test(line))
-    .map((line) => stripMarkdownForSummary(line.replace(/^[-*]\s+/, "")))
-    .filter((line) => line.length >= 8);
-  const numberedBullets = bulletPoints.filter((line) => /[0-9０-９]/.test(line));
-  const otherBullets = bulletPoints.filter((line) => !/[0-9０-９]/.test(line));
-  // 段落は空行と見出しで区切り、各段落の最初の1文を使う（見出しの直後に空行が無いと複数の節が1つにつながっていた）
-  const paragraphPoints: string[] = [];
-  let block: string[] = [];
-  const flush = () => {
-    const text = stripMarkdownForSummary(block.join("\n"));
-    if (text) paragraphPoints.push(firstSentence(text));
-    block = [];
+/**
+ * 要点（最大5件）。清書の見出しごとに1件ずつ取り、前半の節に偏らないようにする。
+ * 各節からは「数字の入った箇条書き → その他の箇条書き → 段落の最初の1文」の順で1件選ぶ。
+ * 節が5つより多いときは全体から均等に間引き、5つより少ないときは各節の2件目以降で埋める。
+ * 見出しそのもの・「概要欄」「質疑応答」の節・ラベル行（「講演テーマ：…」）・1行要約と同じ文（exclude）は使わない。
+ */
+function deriveKeyPoints(cleanup: string, exclude = ""): string[] {
+  const lines = stripSectionsByHeading(cleanup, ["概要欄", "質疑応答"]).split(/\r?\n/).map((line) => line.trim());
+  const sections: string[][] = [];
+  let bullets: string[] = [];
+  let paragraphs: string[] = [];
+  const closeSection = () => {
+    const numbered = bullets.filter((line) => /[0-9０-９]/.test(line));
+    const others = bullets.filter((line) => !/[0-9０-９]/.test(line));
+    const candidates = Array.from(new Set([...numbered, ...others, ...paragraphs])).filter((c) => c !== exclude);
+    if (candidates.length > 0) sections.push(candidates);
+    bullets = [];
+    paragraphs = [];
   };
   let inCode = false;
   for (const line of lines) {
-    if (/^```/.test(line)) { flush(); inCode = !inCode; continue; }
-    if (inCode) continue;
-    if (!line || /^#{1,6}\s/.test(line)) { flush(); continue; }
-    if (/^[-*]\s+/.test(line) || /^\|/.test(line)) continue;
-    block.push(line);
+    if (/^```/.test(line)) { inCode = !inCode; continue; }
+    if (inCode || !line || /^\|/.test(line)) continue;
+    if (/^#{1,6}\s/.test(line)) { closeSection(); continue; }
+    if (/^[-*]\s+/.test(line)) {
+      const text = stripMarkdownForSummary(line.replace(/^[-*]\s+/, ""));
+      if (text.length >= 8) bullets.push(text);
+      continue;
+    }
+    const text = firstSentence(stripMarkdownForSummary(line));
+    if (text.length >= 20 && !isLabelLine(text)) paragraphs.push(text);
   }
-  flush();
-  const longParagraphs = paragraphPoints.filter((line) => line.length >= 20);
-  const points = Array.from(new Set([...numberedBullets, ...otherBullets, ...longParagraphs]));
-  return points.slice(0, 5).map((point) => point.length > 100 ? `${point.substring(0, 97)}...` : point);
+  closeSection();
+
+  const MAX_POINTS = 5;
+  const points: string[] = [];
+  const add = (point: string | undefined) => {
+    if (point && points.length < MAX_POINTS && !points.includes(point)) points.push(point);
+  };
+  if (sections.length > MAX_POINTS) {
+    // 先頭から最後の節まで均等に選ぶ
+    for (let i = 0; i < MAX_POINTS; i++) add(sections[Math.round((i * (sections.length - 1)) / (MAX_POINTS - 1))][0]);
+  } else {
+    for (let depth = 0; points.length < MAX_POINTS && sections.some((c) => c.length > depth); depth++) {
+      for (const candidates of sections) add(candidates[depth]);
+    }
+  }
+  return points.map((point) => point.length > 100 ? `${point.substring(0, 97)}...` : point);
 }
 
 function buildUseSection(category: string): string[] {
@@ -948,7 +982,8 @@ function buildStandardCleanNote(args: {
     ? decideFactCheck(category, channel, args.title)
     : "要確認";
   const themeLink = category && category !== UNCLASSIFIED_CATEGORY ? `[[03 Theme/${category}|${category}]]` : "";
-  const keyPoints = deriveKeyPoints(args.cleanup);
+  const oneLineSummary = deriveOneLineSummary(args.title, args.cleanup);
+  const keyPoints = deriveKeyPoints(args.cleanup, oneLineSummary);
   // MOC（MOC-Youtube清書・MOC-Youtube清書_*）は Youtube清書 フォルダのYouTube動画だけをまとめたものなので、YouTube以外には入れない。
   // カテゴリの入口は「関連テーマ」の 03 Theme/{カテゴリ} が受け持つ（比較MOCもそこから辿れる）
   const relatedLinks = args.sourceType === "youtube"
@@ -972,7 +1007,7 @@ ${aliases.filter(Boolean).map((alias) => `  - ${yamlScalar(alias)}`).join("\n")}
 ${themeLink ? `- ${themeLink}` : "- "}
 
 ## 1行要約
-${deriveOneLineSummary(args.title, args.cleanup)}
+${oneLineSummary}
 
 ## 要点
 ${wikiList(keyPoints)}
