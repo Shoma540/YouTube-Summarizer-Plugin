@@ -1352,7 +1352,18 @@ async function callGemini(
     const isRateLimit = res.status === 429 || data.error.status === "RESOURCE_EXHAUSTED";
     throw new Error(`Gemini API エラー（HTTP ${res.status}）: ${data.error.message}${isRateLimit ? "（rate limit）" : ""}`);
   }
-  const candidateText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  // 本文が複数の parts に分かれて返ることがあるため、全部つないで読む（考え中の部分 thought: true は除く）。
+  // 以前は parts[0] だけを読んでいたので、2つ目以降が黙って消えることがあった
+  const rawParts: Array<{ text?: unknown; thought?: unknown }> = data?.candidates?.[0]?.content?.parts || [];
+  const textParts = rawParts.filter((p) => typeof p?.text === "string" && p.thought !== true).map((p) => p.text as string);
+  const candidateText = textParts.length > 0 ? textParts.join("") : undefined;
+  const finishReasonValue = data?.candidates?.[0]?.finishReason;
+  // STOP（正常終了）と MAX_TOKENS（出力上限。truncated で警告を出す）以外は、途中で止められた返事なので失敗にする。
+  // 失敗にすると callModelWithFallback() が理由を画面ログに出し、次の優先順位のモデルでやり直す。
+  // 以前は RECITATION（ネット上の文章と同じになったため停止）などで書き途中の本文がそのまま保存されていた
+  if (typeof candidateText === "string" && finishReasonValue && finishReasonValue !== "STOP" && finishReasonValue !== "MAX_TOKENS") {
+    throw new Error(`Gemini API の出力が途中で止められました（HTTP ${res.status}、finishReason: ${finishReasonValue}、受け取った本文 ${candidateText.length}字）`);
+  }
   if (typeof candidateText !== "string") {
     // 安全フィルタ等で本文が返らないときは finishReason（候補側）/ blockReason（プロンプト側）に理由が入る
     const finishReason = data?.candidates?.[0]?.finishReason;
