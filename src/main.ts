@@ -795,8 +795,105 @@ function deriveOneLineSummary(title: string, cleanup: string): string {
     // 「講演テーマ：…」のようなラベル行は飛ばし、最初の普通の文を使う
     .filter((line) => !isLabelLine(line));
   // 1行要約は最初の1文だけにする（段落の先頭行が3文あると120字で途中切れになっていた）
-  const summary = candidates[0] ? firstSentence(candidates[0]) : title;
-  return summary.length > 120 ? `${summary.substring(0, 117)}...` : summary;
+  const summary = candidates[0] ? withEnumeratedNames(firstSentence(candidates[0]), cleanup) : title;
+  return summary.length > 150 ? `${summary.substring(0, 147)}...` : summary;
+}
+
+/**
+ * 「3つのスキルがある。」のように数だけ言って中身の名前が無い文に、清書の番号付き見出し（1. 行動力 / 2. … ）の名前を足す。
+ * 例: 「…3つのマストスキルが存在する（行動力・時間管理能力・簿記スキル）。」。数と見出しの個数が合わないときは何もしない
+ */
+function withEnumeratedNames(sentence: string, cleanup: string): string {
+  const countMatch = sentence.match(/([0-9０-９]+|[一二三四五六七八九十])つ/);
+  if (!countMatch) return sentence;
+  const kanji = "一二三四五六七八九十";
+  const raw = countMatch[1].replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0));
+  const count = kanji.includes(raw) ? kanji.indexOf(raw) + 1 : parseInt(raw, 10);
+  if (!(count >= 2 && count <= 10)) return sentence;
+  const names: string[] = [];
+  let inCode = false;
+  for (const line of stripSectionsByHeading(cleanup, ["概要欄", "質疑応答"]).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (/^```/.test(trimmed)) { inCode = !inCode; continue; }
+    if (inCode) continue;
+    const m = trimmed.match(/^#{1,6}\s+(?:[0-9０-９]+[.．、)）:：]|[①-⑩])\s*(.+?)\s*$/);
+    if (m) names.push(stripMarkdownForSummary(m[1]));
+  }
+  if (names.length !== count || names.some((n) => !n || n.length > 30)) return sentence;
+  if (names.every((n) => sentence.includes(n))) return sentence;
+  const list = names.join("・");
+  return /[。！？!?]$/.test(sentence)
+    ? `${sentence.slice(0, -1)}（${list}）${sentence.slice(-1)}`
+    : `${sentence}（${list}）`;
+}
+
+/** YouTubeのURLから再生位置の指定（t= / start= / time_continue= / #t=）を外す */
+function stripYouTubeTimeParam(url: string): string {
+  try {
+    const u = new URL(url);
+    if (!/(^|\.)youtube\.com$|(^|\.)youtu\.be$/.test(u.hostname)) return url;
+    for (const key of ["t", "start", "time_continue"]) u.searchParams.delete(key);
+    if (/^#t=/.test(u.hash)) u.hash = "";
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
+/** タイトルを aliases 用に読みやすくする。【】などの括弧は消さずに残し、リンクを壊す | # ^ [ ] だけ置き換える */
+function aliasTitle(title: string): string {
+  return title
+    .replace(/\|/g, "｜")
+    .replace(/[#^\[\]]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** 概要欄で宣伝・アフィリエイト・注意書きとみなす行 */
+const DESCRIPTION_AD_PATTERN = /accesstrade\.net|moshimo\.com|a8\.net|afl\.rakuten|valuecommerce|referral=|[?&](?:tag|aff|affiliate|ref)=|キャンペーン|ギフト|特典|クーポン|割引|プレゼント|無料体験|資料請求|初月|会員の|体験イベント|PR[)）]|【PR】|#PR/i;
+
+/**
+ * 清書の「概要欄」の節を整える。HTMLアンカー（<a href="URL">URL</a>）は普通のURLに戻し、
+ * 宣伝・アフィリエイト・キャンペーンの項目と「※」の注意書きは外す。項目が残らなければ見出しごと外す
+ */
+function cleanDescriptionSection(cleanup: string): string {
+  const unanchor = (text: string) => text.replace(/<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href: string, label: string) => {
+    const l = label.trim();
+    return !l || l === href || /^https?:\/\//.test(l) ? href : `${l} ${href}`;
+  });
+  const lines = cleanup.split("\n");
+  const out: string[] = [];
+  let i = 0;
+  let inCode = false;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) inCode = !inCode;
+    const heading = inCode ? null : line.trim().match(/^(#{1,6})\s+概要欄\s*$/);
+    if (!heading) { out.push(line); i++; continue; }
+    const level = heading[1].length;
+    const body: string[] = [];
+    i++;
+    while (i < lines.length) {
+      const m = lines[i].trim().match(/^(#{1,6})\s/);
+      if (m && m[1].length <= level) break;
+      body.push(unanchor(lines[i]));
+      i++;
+    }
+    // 箇条書きの項目ごと（続きの行も含む）にまとめて判定する
+    const items: string[][] = [];
+    for (const b of body) {
+      if (/^\s*[-*]\s+/.test(b) || items.length === 0) items.push([b]);
+      else items[items.length - 1].push(b);
+    }
+    const keptItems = items
+      .map((item) => item.filter((l) => !/^\s*(?:[-*]\s+)?※/.test(l)))
+      .filter((item) => item.some((l) => l.trim()) && !item.some((l) => DESCRIPTION_AD_PATTERN.test(l)))
+      .filter((item) => !(/^\s*[-*]\s*$/.test(item[0]) && item.length === 1));
+    const kept = keptItems.flat();
+    while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
+    if (kept.some((l) => l.trim())) out.push(line, ...kept, "");
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd();
 }
 
 /**
@@ -841,7 +938,9 @@ function deriveKeyPoints(cleanup: string, exclude = ""): string[] {
   const closeSection = () => {
     const numbered = bullets.filter((line) => /[0-9０-９]/.test(line));
     const others = bullets.filter((line) => !/[0-9０-９]/.test(line));
-    const candidates = Array.from(new Set([...numbered, ...others, ...paragraphs])).filter((c) => c !== exclude);
+    // 1行要約に名前を足した場合（「…存在する（A・B・C）。」）も、元の文（「…存在する。」）を同じ文として外す
+    const isSummary = (c: string) => c === exclude || (!!exclude && exclude.startsWith(c.replace(/[。！？!?]$/, "")));
+    const candidates = Array.from(new Set([...numbered, ...others, ...paragraphs])).filter((c) => !isSummary(c));
     if (candidates.length > 0) sections.push(candidates);
     bullets = [];
     paragraphs = [];
@@ -862,19 +961,22 @@ function deriveKeyPoints(cleanup: string, exclude = ""): string[] {
   closeSection();
 
   const MAX_POINTS = 5;
-  const points: string[] = [];
-  const add = (point: string | undefined) => {
-    if (point && points.length < MAX_POINTS && !points.includes(point)) points.push(point);
+  const picks: Array<{ section: number; depth: number; text: string }> = [];
+  const add = (section: number, depth: number) => {
+    const text = sections[section][depth];
+    if (text && picks.length < MAX_POINTS && !picks.some((p) => p.text === text)) picks.push({ section, depth, text });
   };
   if (sections.length > MAX_POINTS) {
     // 先頭から最後の節まで均等に選ぶ
-    for (let i = 0; i < MAX_POINTS; i++) add(sections[Math.round((i * (sections.length - 1)) / (MAX_POINTS - 1))][0]);
+    for (let i = 0; i < MAX_POINTS; i++) add(Math.round((i * (sections.length - 1)) / (MAX_POINTS - 1)), 0);
   } else {
-    for (let depth = 0; points.length < MAX_POINTS && sections.some((c) => c.length > depth); depth++) {
-      for (const candidates of sections) add(candidates[depth]);
+    for (let depth = 0; picks.length < MAX_POINTS && sections.some((c) => c.length > depth); depth++) {
+      for (let s = 0; s < sections.length; s++) add(s, depth);
     }
   }
-  return points.map((point) => point.length > 100 ? `${point.substring(0, 97)}...` : point);
+  // 2件目で埋めた分も最後に回さず、清書の見出しの順に並べる
+  picks.sort((a, b) => a.section - b.section || a.depth - b.depth);
+  return picks.map(({ text }) => text.length > 100 ? `${text.substring(0, 97)}...` : text);
 }
 
 function buildUseSection(category: string): string[] {
@@ -899,7 +1001,7 @@ function buildUseSection(category: string): string[] {
       "関連リンクからMOCや近い動画を確認する。",
     ];
   }
-  if (category.includes("発信")) {
+  if (category.includes("発信") || category.includes("副業")) {
     return [
       "媒体、ターゲット、導線、継続条件を分けて整理する。",
       "再利用できる型はテンプレート化する。",
@@ -927,7 +1029,7 @@ function getTopicMoc(category: string): string {
   if (category.includes("AI") && category.includes("業務")) return "[[MOC-Youtube清書_AI活用]]";
   if (category.includes("AI")) return "[[MOC-Youtube清書_AI活用]]";
   if (category.includes("開発") || category.includes("プログラミング")) return "[[MOC-Youtube清書_開発・バイブコーディング]]";
-  if (category.includes("発信")) return "[[MOC-Youtube清書_副業・SNS・マーケティング]]";
+  if (category.includes("発信") || category.includes("副業")) return "[[MOC-Youtube清書_副業・SNS・マーケティング]]";
   if (category.includes("健康") || category.includes("生活")) return "[[MOC-Youtube清書_健康・筋トレ・習慣]]";
   return "";
 }
@@ -961,6 +1063,8 @@ function demoteCleanupHeadings(cleanup: string): string {
 function buildStandardCleanNote(args: {
   sourceType: "youtube" | "article" | "text" | "file";
   title: string;
+  /** aliases の1件目に使う元のタイトル（ファイル名用に【】などを消す前のもの）。無ければ title */
+  aliasTitle?: string;
   url?: string;
   date: string;
   channel?: string;
@@ -971,19 +1075,22 @@ function buildStandardCleanNote(args: {
 }): string {
   const category = normalizeCategory(args.category);
   const channel = args.channel || "";
-  const aliases = [
-    args.title,
+  // 1件目はファイル名（【】などを消したもの）ではなく元のタイトルを読みやすくしたもの。YouTube は表記を1つにそろえる
+  const aliases = Array.from(new Set([
+    aliasTitle(args.aliasTitle || args.title),
     channel,
     category,
-    args.sourceType === "youtube" ? "Youtube" : "",
     args.sourceType === "youtube" ? "YouTube" : "",
-  ];
+  ]));
+  const url = args.url && args.sourceType === "youtube" ? stripYouTubeTimeParam(args.url) : args.url;
+  // 概要欄のHTMLアンカーを普通のURLに戻し、宣伝・注意書きを外す
+  const cleanup = cleanDescriptionSection(args.cleanup);
   const factCheck = args.sourceType === "youtube"
     ? decideFactCheck(category, channel, args.title)
     : "要確認";
   const themeLink = category && category !== UNCLASSIFIED_CATEGORY ? `[[03 Theme/${category}|${category}]]` : "";
-  const oneLineSummary = deriveOneLineSummary(args.title, args.cleanup);
-  const keyPoints = deriveKeyPoints(args.cleanup, oneLineSummary);
+  const oneLineSummary = deriveOneLineSummary(args.title, cleanup);
+  const keyPoints = deriveKeyPoints(cleanup, oneLineSummary);
   // MOC（MOC-Youtube清書・MOC-Youtube清書_*）は Youtube清書 フォルダのYouTube動画だけをまとめたものなので、YouTube以外には入れない。
   // カテゴリの入口は「関連テーマ」の 03 Theme/{カテゴリ} が受け持つ（比較MOCもそこから辿れる）
   const relatedLinks = args.sourceType === "youtube"
@@ -991,7 +1098,7 @@ function buildStandardCleanNote(args: {
     : [];
 
   return `---
-url: ${args.url ? yamlScalar(args.url) : ""}
+url: ${url ? yamlScalar(url) : ""}
 date: ${args.date || ""}
 channel: ${yamlScalar(channel)}
 category: ${yamlScalar(category)}
@@ -1022,7 +1129,7 @@ ${args.sourceType === "youtube" ? wikiList(buildUseSection(category)) : "- "}
 ${wikiList(relatedLinks)}
 
 ## 清書
-${demoteCleanupHeadings(args.cleanup.trim())}
+${demoteCleanupHeadings(cleanup.trim())}
 `;
 }
 
@@ -1439,7 +1546,8 @@ interface PlaylistProcessResult {
 type InputMode = "url" | "text" | "file" | "kindle";
 
 function buildCategoryClassificationPrompt(args: CategoryClassificationInput & { categories: string[] }): string {
-  const { sourceType, title, url, folderName, categories, sections, description } = args;
+  const { sourceType, title, url, folderName, sections, description } = args;
+  const categories = args.categories.includes(UNCLASSIFIED_CATEGORY) ? args.categories : [...args.categories, UNCLASSIFIED_CATEGORY];
   const categoryList = categories.map((cat, index) => `${index + 1}. ${cat}`).join("\n");
   const material = [
     `【資料種別】${sourceType}`,
@@ -1458,6 +1566,8 @@ function buildCategoryClassificationPrompt(args: CategoryClassificationInput & {
 - 新しいカテゴリ名を作らないこと。
 - 表記を変えないこと。
 - 迷う場合は、資料の中心テーマに最も近いカテゴリを1つだけ選ぶこと。
+- 分類は清書の中身（何について話しているか）で決めること。チャンネル名・保存先フォルダ・ついでに出てくる単語（投資・お金など）だけで決めないこと。
+- 中心テーマに合うカテゴリが一覧に無い場合は、近そうなものを無理に選ばず「${UNCLASSIFIED_CATEGORY}」と出力すること。
 - 出力はカテゴリ名のみ。理由、番号、記号、引用符、JSON、説明文は出力しないこと。
 
 【既存カテゴリ一覧】
@@ -2007,7 +2117,8 @@ export default class YTSummarizerPlugin extends Plugin {
     const prompt = buildCategoryClassificationPrompt({ ...args, categories });
     try {
       const result = await callModelWithFallback(this.settings, prompt, undefined, 200, args.controller, args.logCallback);
-      const category = parseCategoryChoice(result.text, categories);
+      // 合うものが無いときの「未分類」は一覧に無くても受け付ける
+      const category = parseCategoryChoice(result.text, categories.includes(UNCLASSIFIED_CATEGORY) ? categories : [...categories, UNCLASSIFIED_CATEGORY]);
       if (!category) {
         console.warn("[YTSummarizer] AIカテゴリ分類が既存カテゴリに一致しませんでした", result.text);
         return {
@@ -3099,6 +3210,7 @@ export default class YTSummarizerPlugin extends Plugin {
     const content = buildStandardCleanNote({
       sourceType: "youtube",
       title: baseName,
+      aliasTitle: (titleInput || "").trim() || title,
       url,
       date,
       channel: channelName || folderName,
@@ -3536,6 +3648,7 @@ export default class YTSummarizerPlugin extends Plugin {
     const content = buildStandardCleanNote({
       sourceType: "youtube",
       title: baseName,
+      aliasTitle: title,
       url,
       date,
       channel: channelName || folderName,
@@ -3616,7 +3729,7 @@ const CLEANUP_REMOVAL_SPOKEN = `【必ず削除するもの】
 - チャンネル登録・高評価・通知・コメント・SNSフォロー・メンバーシップの誘導、案件や商品の宣伝、他動画やイベントの告知
 - 本題に入る前の前置き（「今回は〇〇について解説します」「最後まで見てください」「詳しくは後半で」などの予告・煽り・目次の読み上げ）
 - 話し言葉、フィラー（えー、あのー、まあ、なんか、ですね 等）、相づち、言い直し、口癖
-- 本筋から外れた雑談・脱線した例え話・思い出話
+- 本筋から外れた雑談・脱線した例え話・思い出話（主張を支える例え・比較は脱線ではないので残す）
 - 同じ内容の繰り返し、言い換えただけの重複、冗長な言い回し`;
 
 const CLEANUP_REMOVAL_WRITTEN = `【必ず削除するもの】
@@ -3628,6 +3741,7 @@ const CLEANUP_REMOVAL_WRITTEN = `【必ず削除するもの】
 
 const CLEANUP_STYLE_RULES = `【残し方】
 - 主張・理由・根拠・数字・固有名詞・手順・本筋に必要な具体例は落とさないこと。
+- 特に、数字を使った比較（例:「AとBなら〜の方が得」）、割合・倍率・順位（例:「上位〇%」「〇年後に〇倍」）、主張を支える例え、話し手が出した結論・おすすめの行動は、短くしても必ず1文以上残すこと。冒頭や最後の寸劇・アニメ・まとめで語られた結論も本題の一部として残すこと。削るのは発話の無駄であり、具体的な数字・例・結論ではない。
 - ただし逐語で書き写さないこと。話し言葉を書き言葉に直し、1文を短くし、結論から書くこと。
 - 内容のまとまりごとに「## 見出し」を、その中の区分に「### 小見出し」を付けること。
 - 並列できる情報は「- 」の箇条書きにまとめること。`;
@@ -3754,7 +3868,7 @@ ${CLEANUP_LENGTH_SPOKEN}
 
 ${PROMPT_PRESERVATION_RULES}`;
   const cleanupSpec = hasDescription && isLastPart
-    ? `${cleanupBase}\n\n概要欄に文字起こしと重複しない情報（URL・日付・参考文献・補足情報など）がある場合のみ「## 概要欄」セクションを末尾に追加し、その重複しない情報のみを箇条書き（"* "形式）で書いてください。概要欄のURLはMarkdownリンクにせず、リンク先と表示文字列が同じHTMLアンカー（例: <a href="https://example.com">https://example.com</a>）で記載してください。重複する内容のみの場合は概要欄セクションを省略すること。`
+    ? `${cleanupBase}\n\n概要欄に文字起こしと重複しない情報（URL・日付・参考文献・補足情報など）がある場合のみ「## 概要欄」セクションを末尾に追加し、その重複しない情報のみを箇条書き（"* "形式）で書いてください。概要欄のURLはMarkdownリンクやHTMLタグにせず、URLの文字列だけを書いてください（例: https://example.com）。宣伝・アフィリエイト・キャンペーン・プレゼント・商品やサービスや有料コミュニティの案内と、「※」で始まる注意書きは書かないこと。重複する内容のみの場合は概要欄セクションを省略すること。`
     : `${cleanupBase}\n\n「## 概要欄」見出しは追加しないこと。`;
   const conflictBlock = conflictNote
     ? `【字幕の数字矛盾検出ログ】\n${conflictNote}\n\n`
@@ -3807,7 +3921,7 @@ ${CLEANUP_LENGTH_VIDEO}
 
 ${PROMPT_PRESERVATION_RULES}`;
   const cleanupSpec = hasDescription
-    ? `${cleanupBase}\n\n概要欄に動画の内容と重複しない情報（URL・日付・参考文献・補足情報など）がある場合のみ「## 概要欄」セクションを末尾に追加し、その重複しない情報のみを箇条書き（"* "形式）で書いてください。概要欄のURLはMarkdownリンクにせず、リンク先と表示文字列が同じHTMLアンカー（例: <a href="https://example.com">https://example.com</a>）で記載してください。重複する内容のみの場合は概要欄セクションを省略すること。`
+    ? `${cleanupBase}\n\n概要欄に動画の内容と重複しない情報（URL・日付・参考文献・補足情報など）がある場合のみ「## 概要欄」セクションを末尾に追加し、その重複しない情報のみを箇条書き（"* "形式）で書いてください。概要欄のURLはMarkdownリンクやHTMLタグにせず、URLの文字列だけを書いてください（例: https://example.com）。宣伝・アフィリエイト・キャンペーン・プレゼント・商品やサービスや有料コミュニティの案内と、「※」で始まる注意書きは書かないこと。重複する内容のみの場合は概要欄セクションを省略すること。`
     : `${cleanupBase}\n\n「## 概要欄」見出しは追加しないこと。`;
 
   return `あなたはYouTube動画の清書を行うアシスタントです。この動画には字幕（文字起こし）がないため、添付された動画そのもの（音声・映像）を視聴して清書を生成してください。
