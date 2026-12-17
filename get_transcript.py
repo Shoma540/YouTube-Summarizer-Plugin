@@ -82,12 +82,28 @@ def fetch_video_meta(video_id: str, proxies=None) -> dict:
         "Accept-Language": "ja,en;q=0.9",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
-    try:
-        resp = _req.get(url, headers=headers, proxies=proxies, timeout=15)
-        html = resp.text
-    except Exception:
+    # 公開日が取れないときは1回だけ読み直す（ローテーションプロキシで別のIPになり、同意画面などが返ることがあるため）
+    result = None
+    for _attempt in range(2):
+        try:
+            resp = _req.get(url, headers=headers, proxies=proxies, timeout=15)
+            html = resp.text
+        except Exception:
+            continue
+        parsed = _parse_video_meta(html)
+        if result is None or (not result["title"] and parsed["title"]):
+            result = parsed
+        if parsed["publish_date"] != "動画公開日不明":
+            # 1回目で取れたタイトル等は残し、公開日だけ埋める
+            result = {**parsed, **{k: v for k, v in result.items() if v and k != "publish_date"}, "publish_date": parsed["publish_date"]}
+            break
+    if result is None:
         return {"title": "", "description": "", "channel_name": "", "publish_date": "動画公開日不明"}
+    return result
 
+
+def _parse_video_meta(html: str) -> dict:
+    """YouTubeの動画ページのHTMLからタイトル・概要欄・チャンネル名・公開日を取り出す。"""
     # title
     title_m = re.search(r'<title>([^<]+)</title>', html)
     title = title_m.group(1).replace(" - YouTube", "").strip() if title_m else ""
@@ -136,6 +152,17 @@ def fetch_video_meta(video_id: str, proxies=None) -> dict:
             m2 = re.match(r"(\d{4}-\d{2}-\d{2})", meta_m.group(1))
             if m2:
                 publish_date = m2.group(1)
+    if publish_date == "動画公開日不明":
+        # JSON-LD や meta が無いページでも、プレーヤー情報（microformat）に publishDate / uploadDate が入っている
+        for pattern in [
+            r'"publishDate":"(\d{4}-\d{2}-\d{2})',
+            r'"uploadDate":"(\d{4}-\d{2}-\d{2})',
+            r'<meta\s+itemprop="uploadDate"\s+content="(\d{4}-\d{2}-\d{2})',
+        ]:
+            m3 = re.search(pattern, html)
+            if m3:
+                publish_date = m3.group(1)
+                break
 
     return {"title": title, "description": description, "channel_name": channel_name, "publish_date": publish_date}
 

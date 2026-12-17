@@ -795,7 +795,9 @@ function deriveOneLineSummary(title: string, cleanup: string): string {
     // 「講演テーマ：…」のようなラベル行は飛ばし、最初の普通の文を使う
     .filter((line) => !isLabelLine(line));
   // 1行要約は最初の1文だけにする（段落の先頭行が3文あると120字で途中切れになっていた）
-  const summary = candidates[0] ? withEnumeratedNames(firstSentence(candidates[0]), cleanup) : title;
+  // タイトル見出しのすぐ下に説明文が無く「3つの〜」の子見出しが続くときは、見出しと名前から1文を作る
+  const fromHeading = summaryFromEnumeratedHeading(cleanup);
+  const summary = fromHeading || (candidates[0] ? withEnumeratedNames(firstSentence(candidates[0]), cleanup) : title);
   return summary.length > 150 ? `${summary.substring(0, 147)}...` : summary;
 }
 
@@ -804,22 +806,10 @@ function deriveOneLineSummary(title: string, cleanup: string): string {
  * 例: 「…3つのマストスキルが存在する（行動力・時間管理能力・簿記スキル）。」。数と見出しの個数が合わないときは何もしない
  */
 function withEnumeratedNames(sentence: string, cleanup: string): string {
-  const countMatch = sentence.match(/([0-9０-９]+|[一二三四五六七八九十])つ/);
-  if (!countMatch) return sentence;
-  const kanji = "一二三四五六七八九十";
-  const raw = countMatch[1].replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0));
-  const count = kanji.includes(raw) ? kanji.indexOf(raw) + 1 : parseInt(raw, 10);
-  if (!(count >= 2 && count <= 10)) return sentence;
-  const names: string[] = [];
-  let inCode = false;
-  for (const line of stripSectionsByHeading(cleanup, ["概要欄", "質疑応答"]).split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (/^```/.test(trimmed)) { inCode = !inCode; continue; }
-    if (inCode) continue;
-    const m = trimmed.match(/^#{1,6}\s+(?:[0-9０-９]+[.．、)）:：]|[①-⑩])\s*(.+?)\s*$/);
-    if (m) names.push(stripMarkdownForSummary(m[1]));
-  }
-  if (names.length !== count || names.some((n) => !n || n.length > 30)) return sentence;
+  const count = countWordIn(sentence);
+  if (!count) return sentence;
+  const names = findEnumeratedNames(cleanup, count);
+  if (!names) return sentence;
   if (names.every((n) => sentence.includes(n))) return sentence;
   const list = names.join("・");
   // 「マストスキルは以下の3つである。」は「…は行動力・時間管理スキル・簿記スキルの3つである。」に書き換える
@@ -878,6 +868,72 @@ function normalizeCleanupHeadings(cleanup: string, title: string): string {
     }
     return "#".repeat(Math.min(next, 6)) + line.slice(level);
   }).join("\n").replace(/\n{3,}/g, "\n\n");
+}
+
+/** 「3つ」「三つ」などの数を返す（2〜10のみ。無ければ 0） */
+function countWordIn(text: string): number {
+  const m = text.match(/([0-9０-９]+|[一二三四五六七八九十])つ/);
+  if (!m) return 0;
+  const kanji = "一二三四五六七八九十";
+  const raw = m[1].replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0));
+  const n = kanji.includes(raw) ? kanji.indexOf(raw) + 1 : parseInt(raw, 10);
+  return n >= 2 && n <= 10 ? n : 0;
+}
+
+/** 清書の見出しを上から順に（コードブロック・「概要欄」「質疑応答」の節は除く） */
+function collectCleanupHeadings(cleanup: string): Array<{ level: number; text: string; line: number }> {
+  const out: Array<{ level: number; text: string; line: number }> = [];
+  let inCode = false;
+  stripSectionsByHeading(cleanup, ["概要欄", "質疑応答"]).split(/\r?\n/).forEach((line, index) => {
+    const trimmed = line.trim();
+    if (/^```/.test(trimmed)) { inCode = !inCode; return; }
+    if (inCode) return;
+    const m = trimmed.match(/^(#{1,6})\s+(.*?)\s*$/);
+    if (m) out.push({ level: m[1].length, text: stripMarkdownForSummary(m[2]), line: index });
+  });
+  return out;
+}
+
+/**
+ * 「3つの〜」の中身の名前を清書の見出しから集める。
+ * (1) 番号付き見出し（1. 行動力 / ② …）がちょうど count 個あればそれ。
+ * (2) 無ければ、「3つ」を含む見出し（無ければ最初の見出し）のすぐ下の段の見出しが count 個あればそれ（番号なしの「#### 行動力」など）
+ */
+function findEnumeratedNames(cleanup: string, count: number): string[] | null {
+  const headings = collectCleanupHeadings(cleanup);
+  const ok = (names: string[]) => names.length === count && names.every((n) => n && n.length <= 30);
+  const numbered = headings
+    .map((h) => h.text.match(/^(?:[0-9０-９]+[.．、)）:：]|[①-⑩])\s*(.+)$/))
+    .filter((m): m is RegExpMatchArray => !!m)
+    .map((m) => m[1].trim());
+  if (ok(numbered)) return numbered;
+  const parents = [...headings.filter((h) => countWordIn(h.text) === count), ...(headings[0] ? [headings[0]] : [])];
+  for (const parent of parents) {
+    const start = headings.indexOf(parent);
+    const after: typeof headings = [];
+    for (let i = start + 1; i < headings.length && headings[i].level > parent.level; i++) after.push(headings[i]);
+    if (after.length === 0) continue;
+    const childLevel = Math.min(...after.map((h) => h.level));
+    const children = after.filter((h) => h.level === childLevel).map((h) => h.text.replace(/^(?:[0-9０-９]+[.．、)）:：]|[①-⑩])\s*/, "").trim());
+    if (ok(children)) return children;
+  }
+  return null;
+}
+
+/**
+ * 清書がタイトルの見出し「副業に必要な3つのマストスキル」で始まり、その下にすぐ子の見出しが続く（説明文が無い）とき、
+ * 見出しと子の見出しの名前から1行要約を作る。例:「副業に必要な3つのマストスキルは、行動力・時間管理スキル・簿記スキルである。」
+ */
+function summaryFromEnumeratedHeading(cleanup: string): string | null {
+  const lines = stripSectionsByHeading(cleanup, ["概要欄", "質疑応答"]).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^([-*_])(\s*\1){2,}$/.test(l));
+  const first = lines[0]?.match(/^(#{1,6})\s+(.*?)\s*$/);
+  if (!first || !lines[1] || !/^#{1,6}\s/.test(lines[1])) return null;
+  const headingText = stripMarkdownForSummary(first[2]);
+  const count = countWordIn(headingText);
+  if (!count) return null;
+  const names = findEnumeratedNames(cleanup, count);
+  if (!names) return null;
+  return `${headingText}は、${names.join("・")}である。`;
 }
 
 /** YouTubeのURLから再生位置の指定（t= / start= / time_continue= / #t=）を外す */
@@ -1007,7 +1063,12 @@ function deriveKeyPoints(cleanup: string, exclude = ""): string[] {
     const others = bullets.filter((line) => !/[0-9０-９]/.test(line));
     // 1行要約に名前を足した場合（「…存在する（A・B・C）。」）も、元の文（「…存在する。」）を同じ文として外す
     const isSummary = (c: string) => c === exclude || (!!exclude && exclude.startsWith(c.replace(/[。！？!?]$/, "")));
-    const candidates = Array.from(new Set([...numbered, ...others, ...paragraphs])).filter((c) => !isSummary(c));
+    // 箇条書きが「。」の無い短い言葉（「副業の種類を決める」など）だけなら、節の説明文の最初の文を先に使う
+    const shortOnly = bullets.length > 0 && bullets.every((b) => !/[。！？!?]/.test(b) && b.length < 25);
+    // 説明文は通常20字以上だけ使う。箇条書きが短い言葉だけの節では、短めの説明文（12字以上）も先に使う
+    const longParagraphs = paragraphs.filter((p) => p.length >= 20);
+    const ordered = shortOnly && paragraphs.length > 0 ? [...paragraphs, ...numbered, ...others] : [...numbered, ...others, ...longParagraphs];
+    const candidates = Array.from(new Set(ordered)).filter((c) => !isSummary(c));
     if (candidates.length > 0) sections.push(candidates);
     bullets = [];
     paragraphs = [];
@@ -1023,7 +1084,7 @@ function deriveKeyPoints(cleanup: string, exclude = ""): string[] {
       continue;
     }
     const text = firstSentence(stripMarkdownForSummary(line));
-    if (text.length >= 20 && !isLabelLine(text)) paragraphs.push(text);
+    if (text.length >= 12 && !isLabelLine(text)) paragraphs.push(text);
   }
   closeSection();
 
@@ -3843,6 +3904,16 @@ const CLEANUP_KEEP_CHECK = `- 出力する前に、素材の中の次の4種類�
   3. 主張を支える例え・計算の例
   4. 話し手の結論・おすすめの行動。冒頭や最後の寸劇・アニメ・オチで示された結論も含め、「まとめ」の見出しの中に必ず書く`;
 
+/**
+ * 清書の指示の冒頭近くに置く「最優先」の指示。【最終確認】の CLEANUP_KEEP_CHECK だけでは、
+ * 同じ動画でも回によって数字・比較・結論が抜けた（Gemini 3.5 Flash-Lite）ため、分量の目標より先に読ませる
+ */
+const CLEANUP_KEEP_FIRST = `【最優先（分量の目標より優先する）】素材に出てくる次のものは、1つも落とさずに清書に入れること。逐語で残す必要はなく、それぞれ1文に短くしてよい。
+- 数字を含む文（金額・%・倍・人数・年数・時刻・回数。「〇人に1人」「上位〇%」「〇年後に〇倍」「〇時に起きる」など）
+- 比較（「AでXするよりBでXする方が〜」）、分類・選択肢の話（「〇つのうち〜は避けて通れない」）、別の選択肢の提案（「〜なら〜するのもあり」）
+- 主張を支える例え・計算の例
+- 話し手の結論とおすすめの行動（冒頭や最後の寸劇・アニメ・オチで示されたものも含む）`;
+
 const CLEANUP_QA_WRITTEN = `- 質疑応答は消さず、末尾に「## 質疑応答」として短く残すこと。`;
 
 const CLEANUP_LENGTH_SPOKEN = `【分量】元の文字起こしの半分以下にすること（減らすのは削除対象の発話で、数字・比較・例え・結論は減らさない）。元の分量に近い状態は「整形しただけ」であり清書ではない。逐語に近くなっている場合は削除対象が残っているということなので、削り直してから出力すること。`;
@@ -3957,6 +4028,8 @@ function buildVideoPrompt(args: {
     : `【概要欄】（なし）\n`;
   const cleanupBase = `以下の文字起こしを、読み物として通用する日本語の文章に清書してください。清書とは「文字起こしを整形すること」ではなく、「不要な発話を削って読める文章に書き直すこと」です。
 
+${CLEANUP_KEEP_FIRST}
+
 ${CLEANUP_REMOVAL_SPOKEN}
 
 ${CLEANUP_STYLE_RULES}
@@ -4011,6 +4084,8 @@ function buildVideoUrlPrompt(args: {
     : `【概要欄】（なし）\n`;
   const cleanupBase = `添付された動画の内容を、読み物として通用する日本語の文章に清書してください。清書とは「発話を書き起こすこと」ではなく、「不要な発話を削って読める文章に書き直すこと」です。
 
+${CLEANUP_KEEP_FIRST}
+
 ${CLEANUP_REMOVAL_SPOKEN}
 
 ${CLEANUP_STYLE_RULES}
@@ -4053,7 +4128,9 @@ function buildArticlePrompt(args: {
   totalParts: number;
 }): string {
   const { title, url, text, part, totalParts } = args;
-  const cleanupSpec = `以下の記事本文を、論旨が明確に伝わる文章に清書してください。清書とは「原文を整形すること」ではなく、「不要な部分を削って読める文章に書き直すこと」です。内容・数字・固有名詞は一切変えず、原文の論理構造を保つこと。
+  const cleanupSpec = `以下の記事本文を、論旨が明確に伝わる文章に清書してください。清書とは「原文を整形すること」ではなく、「不要な部分を削って読める文章に書き直すこと」です。
+
+${CLEANUP_KEEP_FIRST}内容・数字・固有名詞は一切変えず、原文の論理構造を保つこと。
 
 ${CLEANUP_REMOVAL_WRITTEN}
 
@@ -4097,7 +4174,9 @@ function buildTextPrompt(args: {
   totalParts: number;
 }): string {
   const { text, part, totalParts } = args;
-  const cleanupSpec = `以下の入力テキストを、論旨が整理された読みやすい文章に清書してください。清書とは「原文を整形すること」ではなく、「不要な部分を削って読める文章に書き直すこと」です。内容・数字・固有名詞は一切変えず、原文の論理構造を保つこと。
+  const cleanupSpec = `以下の入力テキストを、論旨が整理された読みやすい文章に清書してください。清書とは「原文を整形すること」ではなく、「不要な部分を削って読める文章に書き直すこと」です。
+
+${CLEANUP_KEEP_FIRST}内容・数字・固有名詞は一切変えず、原文の論理構造を保つこと。
 
 ${CLEANUP_REMOVAL_WRITTEN}
 
@@ -4266,7 +4345,9 @@ function cleanKindleCleanupOutput(rawText: string): string {
 }
 
 function buildPdfPrompt(): string {
-  const cleanupSpec = `添付ファイルの本文・画像内容を、論旨が明確に伝わる文章に清書してください。清書とは「原文を整形すること」ではなく、「不要な部分を削って読める文章に書き直すこと」です。内容・数字・固有名詞は一切変えず、原文の論理構造を保つこと。
+  const cleanupSpec = `添付ファイルの本文・画像内容を、論旨が明確に伝わる文章に清書してください。清書とは「原文を整形すること」ではなく、「不要な部分を削って読める文章に書き直すこと」です。
+
+${CLEANUP_KEEP_FIRST}内容・数字・固有名詞は一切変えず、原文の論理構造を保つこと。
 
 ${CLEANUP_REMOVAL_WRITTEN}
 
@@ -4348,6 +4429,10 @@ class InputModal extends Modal {
   private copyLogBtnEl: HTMLButtonElement | null = null;
   private submitBtnEl: HTMLButtonElement | null = null;
   private stopBtnEl: HTMLButtonElement | null = null;
+  /** 成功後もモーダルを開いたままにするときに出す「閉じる」ボタン */
+  private closeAfterRunBtnEl: HTMLButtonElement | null = null;
+  /** 今回の実行のログに警告（⚠️・❌・⛔・🔁）が出たか */
+  private runHadWarning = false;
   private runController: RunController | null = null;
   /** 停止ボタンが押されたか / 実際に止まって「停止しました」を出したか（endRunningState で補う） */
   private stopRequested = false;
@@ -4576,6 +4661,16 @@ class InputModal extends Modal {
     });
     stopBtn.style.display = "none";
     this.stopBtnEl = stopBtn;
+
+    // 清書は成功したがログに警告が出たとき、モーダルを閉じずにこのボタンを出す
+    const closeAfterRunBtn = contentEl.createEl("button", {
+      text: "閉じる",
+      cls: "yt-summarizer-btn is-wide",
+    });
+    closeAfterRunBtn.style.display = "none";
+    closeAfterRunBtn.style.marginTop = "6px";
+    closeAfterRunBtn.addEventListener("click", () => this.close());
+    this.closeAfterRunBtnEl = closeAfterRunBtn;
     stopBtn.addEventListener("click", () => {
       const controller = this.runController;
       if (!controller || controller.isAborted) return;
@@ -4620,8 +4715,8 @@ class InputModal extends Modal {
             if (saved instanceof TFile) {
               void this.app.workspace.getLeaf("tab").openFile(saved);
             }
-            // 停止したときはログを読めるようモーダルを開いたままにする
-            if (!kindleRun.isAborted) this.close();
+            // 停止したときはログを読めるようモーダルを開いたままにする。警告が出たときも閉じない
+            if (!kindleRun.isAborted) this.closeAfterSuccess();
           },
         }).catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
@@ -4660,8 +4755,8 @@ class InputModal extends Modal {
                 void this.app.workspace.getLeaf("tab").openFile(lastFile);
               }
             }
-            // 停止したときはログを読めるようモーダルを開いたままにする
-            if (!playlistRun.isAborted) this.close();
+            // 停止したときはログを読めるようモーダルを開いたままにする。警告が出たときも閉じない
+            if (!playlistRun.isAborted) this.closeAfterSuccess();
           },
         }).catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
@@ -4706,7 +4801,8 @@ class InputModal extends Modal {
         doneCallback: (savedPath: string | null) => {
           this.endRunningState();
           if (!savedPath) return;
-          this.close();
+          // 警告が出たときは閉じずにログを残す
+          this.closeAfterSuccess();
         },
       });
     };
@@ -5430,6 +5526,8 @@ class InputModal extends Modal {
     this.runController = controller;
     this.stopRequested = false;
     this.stopConfirmed = false;
+    this.runHadWarning = false;
+    if (this.closeAfterRunBtnEl) this.closeAfterRunBtnEl.style.display = "none";
     if (this.logAreaEl) this.logAreaEl.style.display = "block";
     if (this.copyLogBtnEl) this.copyLogBtnEl.style.display = "";
     if (this.submitBtnEl) {
@@ -5443,6 +5541,19 @@ class InputModal extends Modal {
       this.stopBtnEl.style.display = "";
     }
     return controller;
+  }
+
+  /**
+   * 清書に成功したときにモーダルを閉じる。ただしログに警告（モデルの切り替え・出力上限・失敗など）が出ていたら、
+   * 読めるように閉じずに残し、「閉じる」ボタンを出す（成功すると自動で閉じて警告が見られなかったため）
+   */
+  private closeAfterSuccess() {
+    if (!this.runHadWarning) {
+      this.close();
+      return;
+    }
+    this.appendLog("ℹ️ 清書は保存しました。途中で警告が出たため、ログを確認できるよう画面を開いたままにしています。確認したら「閉じる」を押してください。");
+    if (this.closeAfterRunBtnEl) this.closeAfterRunBtnEl.style.display = "";
   }
 
   /** 清書終了時（完了・失敗・停止いずれも）：ボタンを元に戻す。 */
@@ -5471,6 +5582,7 @@ class InputModal extends Modal {
     const line = this.logAreaEl.createEl("div", { cls: "yt-summarizer-log-line" });
     if (isError) line.addClass("is-error");
     else if (isWarn) line.addClass("is-warn");
+    if (isError || isWarn || /🔁/.test(msg)) this.runHadWarning = true;
     const now = new Date();
     const pad = (n: number) => String(n).padStart(2, "0");
     line.createSpan({ cls: "yt-summarizer-log-time", text: `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())} ` });
