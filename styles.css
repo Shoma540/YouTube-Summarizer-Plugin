@@ -380,7 +380,12 @@
 
 .yt-summarizer-modal button.yt-summarizer-stop-btn {
   font-weight: 600;
-  /* 文字を上下左右とも中央に置く（Obsidianの固定の高さと上下paddingで文字が下にずれるのを防ぐ） */
+}
+
+/* 清書開始ボタン・停止ボタン: 文字を上下左右とも中央に置く（Obsidianの固定の高さと上下paddingで文字が下にずれるのを防ぐ）。
+   2つは同じ位置で入れ替わるので、同じ高さ・同じそろえ方にする */
+.yt-summarizer-modal button.yt-summarizer-submit-btn,
+.yt-summarizer-modal button.yt-summarizer-stop-btn {
   display: flex;
   align-items: center;
   justify-content: center;

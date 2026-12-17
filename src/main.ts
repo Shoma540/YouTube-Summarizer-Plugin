@@ -4327,7 +4327,7 @@ class InputModal extends Modal {
 
     const submitBtn = contentEl.createEl("button", {
       text: "清書開始 ▶",
-      cls: "yt-summarizer-btn mod-cta",
+      cls: "yt-summarizer-btn mod-cta yt-summarizer-submit-btn",
     });
     this.submitBtnEl = submitBtn;
 
@@ -5223,7 +5223,8 @@ class InputModal extends Modal {
     if (this.submitBtnEl) {
       this.submitBtnEl.disabled = false;
       this.submitBtnEl.textContent = "清書開始 ▶";
-      this.submitBtnEl.style.display = "block";
+      // "block" にすると styles.css の flex（上下中央そろえ）が消えるため flex で戻す
+      this.submitBtnEl.style.display = "flex";
     }
   }
 
