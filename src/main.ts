@@ -822,9 +822,62 @@ function withEnumeratedNames(sentence: string, cleanup: string): string {
   if (names.length !== count || names.some((n) => !n || n.length > 30)) return sentence;
   if (names.every((n) => sentence.includes(n))) return sentence;
   const list = names.join("・");
+  // 「マストスキルは以下の3つである。」は「…は行動力・時間管理スキル・簿記スキルの3つである。」に書き換える
+  const leadIn = /(以下|次)の(([0-9０-９]+|[一二三四五六七八九十])つ)/;
+  if (leadIn.test(sentence)) return sentence.replace(leadIn, `${list}の$2`);
   return /[。！？!?]$/.test(sentence)
     ? `${sentence.slice(0, -1)}（${list}）${sentence.slice(-1)}`
     : `${sentence}（${list}）`;
+}
+
+/** 見出しの文字列がタイトルとほぼ同じか（括弧・記号・空白を無視し、見出しの2文字ずつの組の6割以上がタイトルにある） */
+function looksLikeTitle(heading: string, title: string): boolean {
+  const norm = (t: string) => t.normalize("NFKC").replace(/[\s\p{P}\p{S}]/gu, "");
+  const h = norm(heading);
+  const t = norm(title);
+  if (h.length < 4 || !t) return false;
+  if (t.includes(h) || h.includes(t)) return true;
+  let hit = 0;
+  for (let i = 0; i < h.length - 1; i++) if (t.includes(h.slice(i, i + 2))) hit++;
+  return hit / (h.length - 1) >= 0.6;
+}
+
+/**
+ * AIの見出しの段のばらつきをそろえる。
+ * (1) 区切り線（--- / *** / ___ だけの行）は外す。
+ * (2) 最初の見出しがタイトル（動画タイトル等とほぼ同じ）なら、そのあとの見出しはすべてタイトルより1段下にする。
+ *     タイトルと同じ段以上の見出しを1段下げ、その下にある見出しも一緒に1段下げる（タイトルのすぐ下にもとからある深い見出しは変えない）。
+ * コードブロックの中は変えない
+ */
+function normalizeCleanupHeadings(cleanup: string, title: string): string {
+  let inFence = false;
+  const lines = cleanup.split("\n").filter((line) => {
+    if (/^\s*(```|~~~)/.test(line)) inFence = !inFence;
+    return inFence || !/^\s*([-*_])(\s*\1){2,}\s*$/.test(line);
+  });
+  inFence = false;
+  let firstLevel = 0;
+  let underShifted = false;
+  return lines.map((line) => {
+    if (/^\s*(```|~~~)/.test(line)) inFence = !inFence;
+    if (inFence) return line;
+    const m = line.match(/^(#{1,6})[ \t]+(.*?)\s*$/);
+    if (!m) return line;
+    const level = m[1].length;
+    if (!firstLevel) {
+      firstLevel = looksLikeTitle(m[2], title) ? level : -1;
+      return line;
+    }
+    if (firstLevel < 0) return line;
+    let next = level;
+    if (level <= firstLevel) {
+      next = firstLevel + 1;
+      underShifted = true;
+    } else if (underShifted) {
+      next = level + 1;
+    }
+    return "#".repeat(Math.min(next, 6)) + line.slice(level);
+  }).join("\n").replace(/\n{3,}/g, "\n\n");
 }
 
 /** YouTubeのURLから再生位置の指定（t= / start= / time_continue= / #t=）を外す */
@@ -1015,7 +1068,14 @@ function buildUseSection(category: string): string[] {
       "関連リンクからMOCや近い動画を確認する。",
     ];
   }
-  if (category.includes("発信") || category.includes("副業")) {
+  if (category.includes("副業")) {
+    return [
+      "必要なスキル、始める手順、時間とお金の管理を分けて整理する。",
+      "今日できる小さな行動を1つ決め、やったかどうかを自分のメモに残す。",
+      "関連リンクからMOCや近い動画を確認する。",
+    ];
+  }
+  if (category.includes("発信")) {
     return [
       "媒体、ターゲット、導線、継続条件を分けて整理する。",
       "再利用できる型はテンプレート化する。",
@@ -1099,12 +1159,14 @@ function buildStandardCleanNote(args: {
   const url = args.url && args.sourceType === "youtube" ? stripYouTubeTimeParam(args.url) : args.url;
   // 概要欄のHTMLアンカーを普通のURLに戻し、宣伝・注意書きを外す
   const cleanup = cleanDescriptionSection(args.cleanup);
+  // 見出しの段をそろえ、区切り線を外す（タイトルの見出しの下に本文の見出しが来るように）
+  const cleanupNormalized = normalizeCleanupHeadings(cleanup, args.aliasTitle || args.title);
   const factCheck = args.sourceType === "youtube"
     ? decideFactCheck(category, channel, args.title)
     : "要確認";
   const themeLink = category && category !== UNCLASSIFIED_CATEGORY ? `[[03 Theme/${category}|${category}]]` : "";
-  const oneLineSummary = deriveOneLineSummary(args.title, cleanup);
-  const keyPoints = deriveKeyPoints(cleanup, oneLineSummary);
+  const oneLineSummary = deriveOneLineSummary(args.title, cleanupNormalized);
+  const keyPoints = deriveKeyPoints(cleanupNormalized, oneLineSummary);
   // MOC（MOC-Youtube清書・MOC-Youtube清書_*）は Youtube清書 フォルダのYouTube動画だけをまとめたものなので、YouTube以外には入れない。
   // カテゴリの入口は「関連テーマ」の 03 Theme/{カテゴリ} が受け持つ（比較MOCもそこから辿れる）
   const relatedLinks = args.sourceType === "youtube"
@@ -1143,7 +1205,7 @@ ${args.sourceType === "youtube" ? wikiList(buildUseSection(category)) : "- "}
 ${wikiList(relatedLinks)}
 
 ## 清書
-${demoteCleanupHeadings(cleanup.trim())}
+${demoteCleanupHeadings(cleanupNormalized.trim())}
 `;
 }
 
