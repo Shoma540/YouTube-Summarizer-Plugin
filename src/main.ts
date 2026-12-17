@@ -880,10 +880,15 @@ function cleanDescriptionSection(cleanup: string): string {
       i++;
     }
     // 箇条書きの項目ごと（続きの行も含む）にまとめて判定する
+    // 箇条書きでない書き方（「タイトル」「URL」が交互に並ぶ等）でも、空行とURLの行で項目を区切る。
+    // 区切らないと、1つの宣伝行のせいで概要欄全体が外れてしまう
     const items: string[][] = [];
+    let closed = true;
     for (const b of body) {
-      if (/^\s*[-*]\s+/.test(b) || items.length === 0) items.push([b]);
+      if (!b.trim()) { closed = true; continue; }
+      if (/^\s*[-*]\s+/.test(b) || closed) items.push([b]);
       else items[items.length - 1].push(b);
+      closed = /https?:\/\/\S+\s*$/.test(b) && !/^\s*[-*]\s+/.test(b);
     }
     const keptItems = items
       .map((item) => item.filter((l) => !/^\s*(?:[-*]\s+)?※/.test(l)))
@@ -931,7 +936,16 @@ function firstSentence(text: string): string {
  * 見出しそのもの・「概要欄」「質疑応答」の節・ラベル行（「講演テーマ：…」）・1行要約と同じ文（exclude）は使わない。
  */
 function deriveKeyPoints(cleanup: string, exclude = ""): string[] {
-  const lines = stripSectionsByHeading(cleanup, ["概要欄", "質疑応答"]).split(/\r?\n/).map((line) => line.trim());
+  const rawLines = stripSectionsByHeading(cleanup, ["概要欄", "質疑応答"]).split(/\r?\n/);
+  const indentOf = (line: string) => (line.match(/^\s*/) || [""])[0].replace(/\t/g, "    ").length;
+  // 「時間管理のポイントは以下の3つである。」のような前置きの行と、すぐ下に子の箇条書きがある親の行は要点にしない（中身は子の項目にある）
+  const isLeadIn = (index: number): boolean => {
+    const text = rawLines[index].trim().replace(/^[-*]\s+/, "");
+    if (/(以下|次)の[^。]{0,12}(である|です|がある|あります|とおり|通り)?[。：:]?$|[：:]$/.test(text)) return true;
+    const next = rawLines.slice(index + 1).find((l) => l.trim());
+    return !!next && /^\s*[-*]\s+/.test(next) && indentOf(next) > indentOf(rawLines[index]);
+  };
+  const lines = rawLines.map((line, index) => (line.trim() && !/^\s*(#|```|\|)/.test(line) && isLeadIn(index) ? "" : line.trim()));
   const sections: string[][] = [];
   let bullets: string[] = [];
   let paragraphs: string[] = [];
@@ -1037,7 +1051,7 @@ function getTopicMoc(category: string): string {
 function decideFactCheck(category: string, channel: string, title: string): string {
   const hay = `${category} ${channel} ${title}`;
   if (/お笑い|音楽|IPPON|エンタメ/.test(hay)) return "低優先";
-  if (/投資|NISA|株|銘柄|決算|金融|FX|為替|S&P|NASDAQ|米国株|経済|企業|社会|政治|法律|税|不動産|AI|生成AI|Gemini|GPT|Claude|OpenAI|Google|Microsoft|Meta|最新|速報|202[0-9]|健康|筋トレ|栄養|医療|病気|Obsidian|開発|プログラミング|情報収集/.test(hay)) return "要外部確認";
+  if (/投資|NISA|株|銘柄|決算|金融|FX|為替|S&P|NASDAQ|米国株|経済|企業|社会|政治|法律|税|不動産|副業|AI|生成AI|Gemini|GPT|Claude|OpenAI|Google|Microsoft|Meta|最新|速報|202[0-9]|健康|筋トレ|栄養|医療|病気|Obsidian|開発|プログラミング|情報収集/.test(hay)) return "要外部確認";
   return "未確認";
 }
 
@@ -3746,9 +3760,19 @@ const CLEANUP_STYLE_RULES = `【残し方】
 - 内容のまとまりごとに「## 見出し」を、その中の区分に「### 小見出し」を付けること。
 - 並列できる情報は「- 」の箇条書きにまとめること。`;
 
+/**
+ * 【最終確認】の最後に置く「抜けの点検」。CLEANUP_STYLE_RULES の「必ず残す」だけでは軽いモデル（Gemini Flash-Lite 等）が
+ * 分量を減らすときに数字・比較・結論から先に落としていたため、出力直前にもう一度、種類ごとに点検させる
+ */
+const CLEANUP_KEEP_CHECK = `- 出力する前に、素材の中の次の4種類を1つずつ探し、清書に入っているかを確かめること。入っていないものは、合う見出しの下に1文で足してから出力すること。分量を減らすためにこれらを削ってはいけない（削るのは挨拶・宣伝・前置き・フィラー・繰り返し）。
+  1. 数字を含む話（%・倍・円・人・年・回・「〇人に1人」「上位〇%」「〇年後に〇倍」など）
+  2. 比較（「AとBなら〜の方が〜」）と、分類・選択肢の話（「〇つのうち〜は避けて通れない」など）
+  3. 主張を支える例え・計算の例
+  4. 話し手の結論・おすすめの行動。冒頭や最後の寸劇・アニメ・オチで示された結論も含め、「まとめ」の見出しの中に必ず書く`;
+
 const CLEANUP_QA_WRITTEN = `- 質疑応答は消さず、末尾に「## 質疑応答」として短く残すこと。`;
 
-const CLEANUP_LENGTH_SPOKEN = `【分量】元の文字起こしの半分以下にすること。元の分量に近い状態は「整形しただけ」であり清書ではない。逐語に近くなっている場合は削除対象が残っているということなので、削り直してから出力すること。`;
+const CLEANUP_LENGTH_SPOKEN = `【分量】元の文字起こしの半分以下にすること（減らすのは削除対象の発話で、数字・比較・例え・結論は減らさない）。元の分量に近い状態は「整形しただけ」であり清書ではない。逐語に近くなっている場合は削除対象が残っているということなので、削り直してから出力すること。`;
 
 const CLEANUP_LENGTH_WRITTEN = `【分量】元の分量より必ず短くすること（目安7割以下）。原文をそのまま書き写した状態にはしないこと。`;
 
@@ -3893,6 +3917,7 @@ ${SECTIONS_SPEC.replace("{CLEANUP_SPEC}", cleanupSpec)}
 - 区切り行（---SECTION:清書---）を必ずそのまま出力してください。
 - 動画外の知識を使ってはいけません。
 - 出力は必ず日本語で書いてください（素材が日本語以外の場合は日本語に翻訳した上で清書すること）。
+${CLEANUP_KEEP_CHECK}
 `;
 }
 
@@ -3940,6 +3965,7 @@ ${SECTIONS_SPEC.replace("{CLEANUP_SPEC}", cleanupSpec)}
 - 区切り行（---SECTION:清書---）を必ずそのまま出力してください。
 - 動画外の知識を使ってはいけません。
 - 出力は必ず日本語で書いてください（動画が日本語以外の場合は日本語に翻訳した上で清書すること）。
+${CLEANUP_KEEP_CHECK}
 `;
 }
 
@@ -3985,6 +4011,7 @@ ${SECTIONS_SPEC.replace("{CLEANUP_SPEC}", cleanupSpec)}
 - 区切り行（---SECTION:清書---）を必ずそのまま出力してください。
 - 記事外の知識を使ってはいけません。
 - 出力は必ず日本語で書いてください（素材が日本語以外の場合は日本語に翻訳した上で清書すること）。
+${CLEANUP_KEEP_CHECK}
 `;
 }
 
@@ -4026,6 +4053,7 @@ ${SECTIONS_SPEC.replace("{CLEANUP_SPEC}", cleanupSpec)}
 - 区切り行（---SECTION:清書---）を必ずそのまま出力してください。
 - テキスト外の知識を使ってはいけません。
 - 出力は必ず日本語で書いてください（素材が日本語以外の場合は日本語に翻訳した上で清書すること）。
+${CLEANUP_KEEP_CHECK}
 `;
 }
 
@@ -4196,6 +4224,7 @@ ${SECTIONS_SPEC.replace("{CLEANUP_SPEC}", cleanupSpec)}
 - 1行目にタイトル、その後に区切り行（---SECTION:清書---）を必ずそのまま出力してください。
 - 添付ファイル外の知識を使ってはいけません。
 - 出力は必ず日本語で書いてください（素材が日本語以外の場合は日本語に翻訳した上で清書すること）。
+${CLEANUP_KEEP_CHECK}
 `;
 }
 
