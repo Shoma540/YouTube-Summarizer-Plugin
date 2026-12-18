@@ -4454,7 +4454,7 @@ class InputModal extends Modal {
   private copyLogBtnEl: HTMLButtonElement | null = null;
   private submitBtnEl: HTMLButtonElement | null = null;
   private stopBtnEl: HTMLButtonElement | null = null;
-  /** 成功後もモーダルを開いたままにするときに出す「閉じる」ボタン */
+  /** 清書が終わったら（成功・失敗・停止いずれも）出す「閉じる」ボタン。モーダルは自動では閉じず、これを押したときだけ閉じる */
   private closeAfterRunBtnEl: HTMLButtonElement | null = null;
   /** 今回の実行のログに警告（⚠️・❌・⛔・🔁）が出たか */
   private runHadWarning = false;
@@ -4687,7 +4687,7 @@ class InputModal extends Modal {
     stopBtn.style.display = "none";
     this.stopBtnEl = stopBtn;
 
-    // 清書は成功したがログに警告が出たとき、モーダルを閉じずにこのボタンを出す
+    // 清書が終わってもモーダルは自動で閉じず、このボタンを出す（押したときだけ閉じる）
     const closeAfterRunBtn = contentEl.createEl("button", {
       text: "閉じる",
       cls: "yt-summarizer-btn is-wide",
@@ -4740,8 +4740,8 @@ class InputModal extends Modal {
             if (saved instanceof TFile) {
               void this.app.workspace.getLeaf("tab").openFile(saved);
             }
-            // 停止したときはログを読めるようモーダルを開いたままにする。警告が出たときも閉じない
-            if (!kindleRun.isAborted) this.closeAfterSuccess();
+            // モーダルは自動で閉じない（「閉じる」ボタンで閉じる）
+            if (!kindleRun.isAborted) this.noteRunSaved();
           },
         }).catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
@@ -4780,8 +4780,8 @@ class InputModal extends Modal {
                 void this.app.workspace.getLeaf("tab").openFile(lastFile);
               }
             }
-            // 停止したときはログを読めるようモーダルを開いたままにする。警告が出たときも閉じない
-            if (!playlistRun.isAborted) this.closeAfterSuccess();
+            // モーダルは自動で閉じない（「閉じる」ボタンで閉じる）
+            if (!playlistRun.isAborted) this.noteRunSaved();
           },
         }).catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
@@ -4826,8 +4826,8 @@ class InputModal extends Modal {
         doneCallback: (savedPath: string | null) => {
           this.endRunningState();
           if (!savedPath) return;
-          // 警告が出たときは閉じずにログを残す
-          this.closeAfterSuccess();
+          // モーダルは自動で閉じない（「閉じる」ボタンで閉じる）
+          this.noteRunSaved();
         },
       });
     };
@@ -5569,16 +5569,14 @@ class InputModal extends Modal {
   }
 
   /**
-   * 清書に成功したときにモーダルを閉じる。ただしログに警告（モデルの切り替え・出力上限・失敗など）が出ていたら、
-   * 読めるように閉じずに残し、「閉じる」ボタンを出す（成功すると自動で閉じて警告が見られなかったため）
+   * 清書に成功したときにログへ一言出す。モーダルは警告の有無に関係なく自動では閉じない
+   * （2026-12-18〜。「閉じる」ボタンは endRunningState() で出す）。
+   * ログに警告（モデルの切り替え・出力上限・失敗など）が出ていたら、そのことも書き添える
    */
-  private closeAfterSuccess() {
-    if (!this.runHadWarning) {
-      this.close();
-      return;
-    }
-    this.appendLog("ℹ️ 清書は保存しました。途中で警告が出たため、ログを確認できるよう画面を開いたままにしています。確認したら「閉じる」を押してください。");
-    if (this.closeAfterRunBtnEl) this.closeAfterRunBtnEl.style.display = "";
+  private noteRunSaved() {
+    this.appendLog(this.runHadWarning
+      ? "ℹ️ 清書は保存しました。途中で警告が出ています。ログを確認したら「閉じる」を押してください。"
+      : "ℹ️ 清書は保存しました。確認したら「閉じる」を押してください。");
   }
 
   /** 清書終了時（完了・失敗・停止いずれも）：ボタンを元に戻す。 */
@@ -5598,6 +5596,8 @@ class InputModal extends Modal {
       // "" で styles.css の表示（flexで上下中央）に戻す。"block" にすると中央そろえが消える
       this.submitBtnEl.style.display = "";
     }
+    // 成功・失敗・停止のどれでも「閉じる」ボタンを出す（モーダルは自動で閉じない）
+    if (this.closeAfterRunBtnEl) this.closeAfterRunBtnEl.style.display = "";
   }
 
   private appendLog(msg: string) {
