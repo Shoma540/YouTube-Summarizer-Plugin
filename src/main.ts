@@ -5091,23 +5091,24 @@ class InputModal extends Modal {
     playlistSaveHint.style.display = "none";
     playlistSaveHint.style.margin = "-4px 0 10px 138px";
     this.playlistSaveHintEl = playlistSaveHint;
-    const label = row.createSpan({ text: "保存先", cls: "yt-summarizer-dropdown-label" });
+    const label = row.createSpan({ text: "保存先フォルダ名", cls: "yt-summarizer-dropdown-label" });
     label.style.minWidth = "130px";
     label.style.flexShrink = "0";
 
     const wrap = row.createDiv({ cls: "yt-summarizer-custom-dropdown-wrap" });
     wrap.style.flex = "1";
     wrap.style.minWidth = "0";
-    const btn = wrap.createEl("button", { cls: "yt-summarizer-dropdown-btn" });
+    // 枠・角丸・色・高さは他のボタンと同じ共通クラス（yt-summarizer-btn）で決める。
+    // 長い保存先名を折り返して左寄せにするため、横幅・折り返し・寄せ・上下の余白だけここで上書きする
+    const btn = wrap.createEl("button", { cls: "yt-summarizer-btn yt-summarizer-dropdown-btn" });
     btn.style.width = "100%";
     btn.style.minWidth = "0";
+    btn.style.justifyContent = "flex-start";
     btn.style.textAlign = "left";
     btn.style.whiteSpace = "normal";
     btn.style.overflowWrap = "anywhere";
-    btn.style.height = "auto";
-    btn.style.minHeight = "32px";
     btn.style.lineHeight = "1.35";
-    btn.style.padding = "6px 10px";
+    btn.style.padding = "6px 14px";
     this.folderNameBtnEl = btn;
     this.refreshFolderNameButton();
 
