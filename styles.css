@@ -298,7 +298,8 @@ button.yt-summarizer-btn:active {
   gap: 4px;
   width: fit-content;
   height: auto;
-  min-height: 40px;
+  /* 高さは入力欄（Obsidian標準の --input-height、1.15.1 では 30px）にそろえる */
+  min-height: var(--input-height, 30px);
   min-width: 40px;
   padding: 0 14px;
   margin: 0;

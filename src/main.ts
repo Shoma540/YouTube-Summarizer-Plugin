@@ -1132,6 +1132,23 @@ function truncateAtBoundary(text: string, limit: number): string {
   return lastInLimit ? text.substring(0, lastInLimit.end) + (lastInLimit.sentence ? "" : "…") : text;
 }
 
+/**
+ * 保存先・Kindleの本のドロップダウンのボタン。枠・角丸・色・高さ（入力欄と同じ）は他のボタンと同じ共通クラス
+ * （yt-summarizer-btn）で決め、ここでは横幅いっぱい・左寄せ・長い名前の折り返し・太字にしない、だけを上書きする
+ */
+function styleDropdownButton(btn: HTMLButtonElement): void {
+  btn.addClass("yt-summarizer-btn", "yt-summarizer-dropdown-btn");
+  btn.style.width = "100%";
+  btn.style.justifyContent = "flex-start";
+  btn.style.textAlign = "left";
+  btn.style.whiteSpace = "normal";
+  btn.style.overflowWrap = "anywhere";
+  btn.style.fontWeight = "normal";
+  btn.style.lineHeight = "1.35";
+  // 1行のときは共通クラスの最小の高さ（入力欄と同じ）になり、折り返したときだけ高くなる
+  btn.style.padding = "4px 14px";
+}
+
 function buildUseSection(category: string): string[] {
   if (category.includes("Obsidian") || category.includes("思考整理") || category.includes("情報収集")) {
     return [
@@ -4934,10 +4951,9 @@ class InputModal extends Modal {
 
     const wrap = row.createDiv({ cls: "yt-summarizer-custom-dropdown-wrap" });
     wrap.style.flex = "1";
-    const btn = wrap.createEl("button", { cls: "yt-summarizer-dropdown-btn" });
-    btn.style.width = "100%";
+    const btn = wrap.createEl("button");
+    styleDropdownButton(btn);
     btn.style.minWidth = "160px";
-    btn.style.textAlign = "left";
     this.kindleBtnEl = btn;
     this.refreshKindleButton();
 
@@ -5098,17 +5114,9 @@ class InputModal extends Modal {
     const wrap = row.createDiv({ cls: "yt-summarizer-custom-dropdown-wrap" });
     wrap.style.flex = "1";
     wrap.style.minWidth = "0";
-    // 枠・角丸・色・高さは他のボタンと同じ共通クラス（yt-summarizer-btn）で決める。
-    // 長い保存先名を折り返して左寄せにするため、横幅・折り返し・寄せ・上下の余白だけここで上書きする
-    const btn = wrap.createEl("button", { cls: "yt-summarizer-btn yt-summarizer-dropdown-btn" });
-    btn.style.width = "100%";
+    const btn = wrap.createEl("button");
+    styleDropdownButton(btn);
     btn.style.minWidth = "0";
-    btn.style.justifyContent = "flex-start";
-    btn.style.textAlign = "left";
-    btn.style.whiteSpace = "normal";
-    btn.style.overflowWrap = "anywhere";
-    btn.style.lineHeight = "1.35";
-    btn.style.padding = "6px 14px";
     this.folderNameBtnEl = btn;
     this.refreshFolderNameButton();
 
