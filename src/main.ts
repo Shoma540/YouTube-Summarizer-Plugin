@@ -4608,7 +4608,7 @@ class InputModal extends Modal {
     titleInputRow.style.alignItems = "flex-start";
     titleInputRow.style.gap = "8px";
     titleInputRow.style.margin = "10px 0";
-    const titleLabel = titleInputRow.createSpan({ text: "各ファイルタイトル", cls: "yt-summarizer-dropdown-label" });
+    const titleLabel = titleInputRow.createSpan({ text: "ファイルタイトル", cls: "yt-summarizer-dropdown-label" });
     titleLabel.style.minWidth = "130px";
     titleLabel.style.paddingTop = "6px";
     titleLabel.style.whiteSpace = "nowrap";
