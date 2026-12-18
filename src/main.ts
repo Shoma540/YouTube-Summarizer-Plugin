@@ -1041,7 +1041,7 @@ function firstSentence(text: string): string {
 /**
  * 要点（最大5件）。清書の見出しごとに1件ずつ取り、前半の節に偏らないようにする。
  * 各節からは「数字の入った箇条書き → その他の箇条書き → 段落の最初の1文」の順で1件選ぶ。
- * 節が5つより多いときは全体から均等に間引き、5つより少ないときは各節の2件目以降で埋める。
+ * 節が5つより多いときは全体から均等に間引く。5つより少なくても同じ節から2件目は取らない（1見出し1件）。
  * 見出しそのもの・「概要欄」「質疑応答」の節・ラベル行（「講演テーマ：…」）・1行要約と同じ文（exclude）は使わない。
  */
 function deriveKeyPoints(cleanup: string, exclude = ""): string[] {
@@ -1089,22 +1089,47 @@ function deriveKeyPoints(cleanup: string, exclude = ""): string[] {
   closeSection();
 
   const MAX_POINTS = 5;
-  const picks: Array<{ section: number; depth: number; text: string }> = [];
-  const add = (section: number, depth: number) => {
-    const text = sections[section][depth];
-    if (text && picks.length < MAX_POINTS && !picks.some((p) => p.text === text)) picks.push({ section, depth, text });
-  };
-  if (sections.length > MAX_POINTS) {
+  // 1つの見出しからは1件だけ。同じ文が別の節の1件目と重なったときは、その節の次の候補を使う
+  const picks: string[] = [];
+  const indexes = sections.length > MAX_POINTS
     // 先頭から最後の節まで均等に選ぶ
-    for (let i = 0; i < MAX_POINTS; i++) add(Math.round((i * (sections.length - 1)) / (MAX_POINTS - 1)), 0);
-  } else {
-    for (let depth = 0; picks.length < MAX_POINTS && sections.some((c) => c.length > depth); depth++) {
-      for (let s = 0; s < sections.length; s++) add(s, depth);
+    ? Array.from(new Set(Array.from({ length: MAX_POINTS }, (_, i) => Math.round((i * (sections.length - 1)) / (MAX_POINTS - 1)))))
+    : sections.map((_, i) => i);
+  for (const s of indexes) {
+    const text = sections[s].find((c) => !picks.includes(c));
+    if (text) picks.push(text);
+  }
+  return picks.map((text) => truncateAtBoundary(text, 100));
+}
+
+/**
+ * 長い要点を短くする。字数の途中では切らず、文の終わり（「。」「！」「？」）か、
+ * かっこを閉じた所（「）」「」」など、かっこの外に戻った所）で切る。
+ * 文の終わりで切ったときはそのまま、かっこを閉じた所で切ったときだけ「…」を付ける。
+ * limit 字以内に切れる所が無ければ、limit を過ぎて最初に切れる所まで残す（無ければ全文）。
+ */
+function truncateAtBoundary(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const open = "（(「『【［[";
+  const close = "）)」』】］]";
+  let depth = 0;
+  let lastInLimit: { end: number; sentence: boolean } | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    let boundary: { end: number; sentence: boolean } | null = null;
+    if (open.includes(ch)) depth++;
+    else if (close.includes(ch)) {
+      if (depth > 0) depth--;
+      if (depth === 0) boundary = { end: i + 1, sentence: /[。！？!?]/.test(text[i - 1] || "") };
+    } else if (depth === 0 && /[。！？!?]/.test(ch)) boundary = { end: i + 1, sentence: true };
+    if (!boundary || boundary.end >= text.length) continue;
+    if (boundary.end <= limit) lastInLimit = boundary;
+    else {
+      const cut = lastInLimit || boundary;
+      return text.substring(0, cut.end) + (cut.sentence ? "" : "…");
     }
   }
-  // 2件目で埋めた分も最後に回さず、清書の見出しの順に並べる
-  picks.sort((a, b) => a.section - b.section || a.depth - b.depth);
-  return picks.map(({ text }) => text.length > 100 ? `${text.substring(0, 97)}...` : text);
+  return lastInLimit ? text.substring(0, lastInLimit.end) + (lastInLimit.sentence ? "" : "…") : text;
 }
 
 function buildUseSection(category: string): string[] {
